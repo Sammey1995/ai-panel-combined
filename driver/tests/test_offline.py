@@ -95,6 +95,31 @@ class PanelOfflineTests(unittest.TestCase):
         self.assertEqual(st["perplexity"]["state"], "ready")
 
 
+class PerplexityLaunchDeathTests(unittest.TestCase):
+    """The non-root-user failsafe keys on one specific failure signature:
+    the server's browser dying at launch. These strings are the real error
+    shapes (the first is verbatim from the Galaxy S10, Dec 1 2026)."""
+
+    def test_real_s10_signature_matches(self):
+        from driver.engines.perplexity_engine import browser_launch_died
+        text = "Tool 'search' execution failed: browserType.launchPersistentContext: Target page, context or browser has been closed"
+        self.assertTrue(browser_launch_died(text))
+
+    def test_sigtrap_and_exit133_match(self):
+        from driver.engines.perplexity_engine import browser_launch_died
+        self.assertTrue(browser_launch_died("<process did exit: exitCode=null, signal=SIGTRAP>"))
+        self.assertTrue(browser_launch_died("chrome exited with exitcode=133"))
+
+    def test_generic_failures_do_not_match(self):
+        from driver.engines.perplexity_engine import browser_launch_died
+        self.assertFalse(browser_launch_died("not signed in"))
+        self.assertFalse(browser_launch_died("No answer found"))
+        self.assertFalse(browser_launch_died("network unreachable"))
+        self.assertFalse(browser_launch_died("Target page, context or browser has been closed"))  # mid-session close, not a launch death
+        self.assertFalse(browser_launch_died(""))
+        self.assertFalse(browser_launch_died(None))
+
+
 class McpServeTests(unittest.TestCase):
     def test_serve_handshake_and_tools(self):
         env = dict(os.environ)
