@@ -86,6 +86,17 @@ replace them.
   `engines/perplexity/install-notes.md`.
 - **Verify the vendored engines:** `sh scripts/verify_hashes.sh` checks
   every pinned file against `HASHES.txt`.
+- **Perplexity browser failsafe (automatic, no per-device config):** on a
+  device whose Chromium dies the instant it launches as the current user
+  (the Galaxy S10's old-PRoot fake-root FD handling is the known case —
+  Playwright reports `launchPersistentContext: Target page, context or
+  browser has been closed`), the driver detects that exact launch-death
+  signature on the first tool call and retries the server as a non-root
+  user whose HOME carries its own Perplexity install + Playwright browsers
+  (via `su`). The working route is cached in `driver/.perplexity_route.json`
+  (never in `config.json`), results carry `"route": "failsafe:<user>"`
+  while it is in use, and a cached route that later dies is dropped and
+  re-detected. Every other device simply uses the standard launch.
 
 ## Tests
 
