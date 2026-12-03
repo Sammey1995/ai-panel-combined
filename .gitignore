@@ -1,0 +1,10 @@
+# Machine-local files — never committed, never published.
+# config.json holds per-machine paths; credentials.conf can hold REAL
+# passwords (Sammey1995 fills it in himself, mode 600). The repo ships only
+# the *.example.* templates for both.
+driver/config.json
+driver/credentials.conf
+driver/.perplexity_route.json
+driver/.gemini_route.json
+__pycache__/
+*.pyc
