@@ -4,19 +4,100 @@ The vendored script (engines/gemini/gemini.py, the custom.gemini connector's
 CLI) already implements credential resolution (Muse surrogate on Muse's VM,
 GEMINI_API_KEY / GOOGLE_API_KEY env, ~/.config/custom-gemini/api_key file)
 and clean exit-code semantics. This adapter calls its cmd_ask()/cmd_models()
-directly and captures what they print — no new credential handling here.
+directly and captures what they print.
+
+One addition (Dec 1, 2026): credentials.conf's GeminiAPIKey. When the
+Panel sets `api_key_override` to a non-empty value, that key takes
+precedence over the vendored script's own sources. The vendored script
+checks the GEMINI_API_KEY environment variable FIRST, so the adapter
+places the override there for the duration of each call and restores
+the environment afterwards — precedence becomes: config GeminiAPIKey,
+then env, then the key file, exactly the existing order below the new
+first source. The vendored file itself is untouched (hash-pinned), and
+the key value is never logged.
 """
 
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import sys
+import threading
 import time
+import urllib.error
 
 from .common import looks_like_refusal, response
 
 ENGINE = "gemini"
+
+# Markers that mean the API *credential* was the problem (missing key, key
+# rejected) — as opposed to quota/rate limits or a refused prompt. The
+# panel uses exactly this test to decide whether ask_gemini may fall back
+# to the browser route (Sammey1995's GeminiUseAPI rule, Dec 1, 2026): fallback
+# happens on authentication failure ONLY, never on quota.
+_AUTH_MARKERS = (
+    "no gemini api key",
+    "api_key_invalid",
+    "api key not valid",
+    "invalid api key",
+    "api key expired",
+    "unauthenticated",
+    "invalid authentication",
+    "401",
+    "403",
+)
+
+
+def is_auth_failure(result):
+    """True when an ask result (or a status entry) shows the Gemini API
+    failed to AUTHENTICATE. Accepts both shapes: ask responses carry the
+    text in 'error', status entries in 'detail'."""
+    if not result:
+        return False
+    if result.get("status") == "ok" or result.get("state") == "ready":
+        return False
+    text = (result.get("error") or result.get("detail") or "").lower()
+    if not text:
+        return False
+    if "quota" in text or "429" in text or "rate limit" in text or "rate_limit" in text:
+        return False
+    return any(marker in text for marker in _AUTH_MARKERS)
+
+
+def _describe_api_exception(exc):
+    """One-line detail for an exception escaping the vendored script.
+
+    The vendored cmd_ask/cmd_models RAISE operational errors — only the
+    script's CLI wrappers (run_ask/run_models) convert them into printed
+    'error: ...' lines — so this adapter, which calls cmd_* directly,
+    must do that conversion itself. For an HTTPError, mirror the CLI's
+    report_error: the provider's own message is read out of the response
+    body, because that is where 'API key not valid' lives. str(HTTPError)
+    alone is just 'HTTP Error 400: Bad Request', which hides the
+    authentication failure from is_auth_failure() and silently defeats
+    the browser fallback — the body read is what makes a rejected key
+    fall back exactly like a missing one."""
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            body = exc.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        try:
+            detail = json.loads(body).get("error", {}).get("message", "")
+        except Exception:
+            detail = ""
+        if not detail and body:
+            detail = body[:200]
+        text = f"HTTP {exc.code} {exc.reason}"
+        return f"{text}: {detail}" if detail else text
+    return str(exc)
+
+
+# Serializes calls that run under a GeminiAPIKey override: the override
+# travels through the process environment, which is process-wide.
+_KEY_OVERRIDE_LOCK = threading.Lock()
 
 
 class GeminiEngine:
@@ -26,6 +107,29 @@ class GeminiEngine:
         self.script = cfg.get("script")
         self.default_model = cfg.get("model")
         self._module = None
+        # credentials.conf's GeminiAPIKey (set by the Panel; '' = use the
+        # vendored script's own env/file sources, unchanged).
+        self.api_key_override = ""
+
+    @contextlib.contextmanager
+    def _key_override(self):
+        """Run the wrapped call with GEMINI_API_KEY set to the config's
+        GeminiAPIKey when one is configured; a no-op otherwise. The
+        previous environment is restored exactly, set or unset."""
+        key = (self.api_key_override or "").strip()
+        if not key:
+            yield
+            return
+        with _KEY_OVERRIDE_LOCK:
+            old = os.environ.get("GEMINI_API_KEY")
+            os.environ["GEMINI_API_KEY"] = key
+            try:
+                yield
+            finally:
+                if old is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = old
 
     def _load(self):
         if self._module is not None:
@@ -51,10 +155,10 @@ class GeminiEngine:
             }
         out, err = io.StringIO(), io.StringIO()
         try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self._key_override(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = module.cmd_models()
-        except Exception as exc:  # operational errors are handled inside; be safe
-            code, err = 1, io.StringIO(str(exc))
+        except Exception as exc:  # cmd_models raises operational errors; describe like the CLI does
+            code, err = 1, io.StringIO(_describe_api_exception(exc))
         if code == 0:
             return {
                 "engine": ENGINE,
@@ -79,17 +183,25 @@ class GeminiEngine:
             return response(ENGINE, "unavailable", error=f"gemini script not found: {self.script}", started=started)
         use_model = model or self.default_model or getattr(module, "DEFAULT_MODEL", "gemini-3.5-flash-lite")
         out, err = io.StringIO(), io.StringIO()
+        raised = None
         try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self._key_override(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = module.cmd_ask(use_model, prompt)
         except Exception as exc:
-            return response(ENGINE, "error", error=f"gemini call raised: {exc}", started=started)
+            # cmd_ask raises operational errors (see _describe_api_exception);
+            # describe the failure and let the classification below see it,
+            # so a rejected key is classified — and falls back — exactly
+            # like a printed error line.
+            code, raised = 1, _describe_api_exception(exc)
         answer = out.getvalue().strip()
         if code == 0 and answer:
             status = "refused" if looks_like_refusal(answer) else "ok"
             return response(ENGINE, status, answer=answer, started=started)
-        detail = (err.getvalue() or "").strip().splitlines()
-        detail = detail[-1] if detail else f"gemini exited {code} with no answer"
+        if raised is not None:
+            detail = raised
+        else:
+            detail = (err.getvalue() or "").strip().splitlines()
+            detail = detail[-1] if detail else f"gemini exited {code} with no answer"
         low = detail.lower()
         if "blocked the prompt" in low or "blockreason" in low:
             return response(ENGINE, "refused", error=detail, started=started)
