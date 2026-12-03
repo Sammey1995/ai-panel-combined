@@ -26,11 +26,13 @@ _REPO = os.path.dirname(_HERE)
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
+from driver.credentials import CredentialsError, load_credentials  # noqa: E402
 from driver.engines.chatgpt_engine import ChatGPTEngine  # noqa: E402
-from driver.engines.gemini_engine import GeminiEngine  # noqa: E402
+from driver.engines.gemini_browser_engine import GeminiBrowserEngine  # noqa: E402
+from driver.engines.gemini_engine import GeminiEngine, is_auth_failure  # noqa: E402
 from driver.engines.perplexity_engine import PerplexityEngine  # noqa: E402
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ENGINES = ("gemini", "chatgpt", "perplexity")
 
 _log_lock = threading.Lock()
@@ -68,6 +70,16 @@ DEFAULT_CONFIG = {
         "enabled": True,
         "script": "{HOME}/custom-connectors/custom.gemini/bin/gemini.py",
         "model": None,
+        # Browser-route settings (used when credentials.conf's GeminiUseAPI
+        # is false, or as the automatic fallback when the API fails to
+        # authenticate). The route switch itself lives in credentials.conf,
+        # NOT here — see driver/credentials.py.
+        "browser": {
+            "profile_dir": "{HOME}/.config/muse-ai-panel/gemini-profile",
+            "headless": False,
+            "env": {"DISPLAY": ":99"},
+            "login_timeout_s": 120,
+        },
     },
     "chatgpt": {
         "enabled": True,
@@ -119,16 +131,185 @@ class Panel:
     def __init__(self, config=None):
         self.config = config or load_config()
         self._engines = {}
+        self._credentials = None
+        self._credentials_error = None
 
     def _engine(self, name):
         if name not in self._engines:
             cfg = self.config.get(name, {})
-            cls = {"gemini": GeminiEngine, "chatgpt": ChatGPTEngine, "perplexity": PerplexityEngine}[name]
+            cls = {
+                "gemini": GeminiEngine,
+                "gemini_browser": GeminiBrowserEngine,
+                "chatgpt": ChatGPTEngine,
+                "perplexity": PerplexityEngine,
+            }[name]
+            if name == "gemini_browser":
+                cfg = self.config.get("gemini", {})
             self._engines[name] = cls(cfg, log)
         return self._engines[name]
 
     def _disabled(self, name):
         return not self.config.get(name, {}).get("enabled", True)
+
+    # -- Gemini routing (GeminiUseAPI + GeminiRoute, in credentials.conf) ----
+    def _load_panel_credentials(self):
+        if self._credentials is None and self._credentials_error is None:
+            try:
+                self._credentials = load_credentials(log)
+            except CredentialsError as exc:
+                self._credentials_error = str(exc)
+                log(f"credentials: {exc} — Gemini routing defaults to the API route")
+        return self._credentials
+
+    def _gemini_use_api(self):
+        """Sammey1995's GeminiUseAPI rule: true (the default, including when no
+        credentials file exists) = the API route serves ask_gemini, with an
+        automatic browser fallback on authentication failure only; false =
+        the browser route serves it directly."""
+        creds = self._load_panel_credentials()
+        if creds is None:
+            return True
+        return creds["gemini"].gemini_use_api
+
+    def _gemini_route(self):
+        """Sammey1995's GeminiRoute rule (Dec 2, 2026): 'api-first' (the
+        default, including when the line is absent or no credentials file
+        exists) | 'browser-first' | 'both'. Consulted only when
+        GeminiUseAPI is true — GeminiUseAPI=false always serves the
+        browser route directly, exactly as before this setting existed."""
+        creds = self._load_panel_credentials()
+        if creds is None:
+            return "api-first"
+        return creds["gemini"].gemini_route
+
+    def _gemini_api_key(self):
+        """credentials.conf's GeminiAPIKey ('' when unset or unreadable).
+        The value itself is never logged — only handed to the API engine
+        as its first-precedence key source."""
+        creds = self._load_panel_credentials()
+        if creds is None:
+            return ""
+        return creds["gemini"].gemini_api_key
+
+    def _api_engine(self):
+        """The Gemini API engine with the current GeminiAPIKey override
+        applied (refreshed per call so a hand edit takes effect without
+        a restart)."""
+        engine = self._engine("gemini")
+        engine.api_key_override = self._gemini_api_key()
+        return engine
+
+    def _ask_gemini_browser(self, prompt, model=None, timeout_s=300):
+        res = self._engine("gemini_browser").ask(prompt, model=model, timeout_s=timeout_s)
+        res.setdefault("route", "browser")
+        return res
+
+    @staticmethod
+    def _route_served(res):
+        """A route 'served' an ask when it produced a substantive outcome:
+        an answer (ok) or the model's own refusal. Anything else — no
+        answer, sign-in failure, engine error, route unavailable — is a
+        route failure."""
+        return res.get("status") in ("ok", "refused")
+
+    @staticmethod
+    def _one_line(text, limit=200):
+        """First line of an error, capped — a browser engine error can be
+        a whole multi-line launch log (seen live on the S10), which would
+        bury the message it rides in. Full errors stay in the per-route
+        breakdown and the engines' own logs."""
+        text = (text or "").strip()
+        return text.splitlines()[0][:limit] if text else ""
+
+    def _ask_gemini_browser_first(self, prompt, model=None, timeout_s=300):
+        """GeminiRoute=browser-first: the browser route (the web UI, with
+        the profile's selected model) serves first; on any route failure
+        the same ask falls back to the API route. The fallback result
+        carries 'browser_error', mirroring 'api_error' on the api-first
+        fallback."""
+        res = self._ask_gemini_browser(prompt, model=model, timeout_s=timeout_s)
+        if self._route_served(res):
+            log(f"ask gemini -> {res['status']} via browser route (GeminiRoute=browser-first) ({res['elapsed_s']}s)")
+            return res
+        log(f"ask gemini: browser route failed ({res.get('status')}: {res.get('error')}); falling back to the API route (GeminiRoute=browser-first)")
+        api = self._api_engine().ask(prompt, model=model, timeout_s=timeout_s)
+        api.setdefault("route", "api")
+        api["browser_error"] = res.get("error") or res.get("status")
+        log(f"ask gemini -> {api['status']} via api fallback (GeminiRoute=browser-first) ({api['elapsed_s']}s)")
+        return api
+
+    def _ask_gemini_both(self, prompt, model=None, timeout_s=300):
+        """GeminiRoute=both: the same question goes to BOTH routes and
+        both answers come back, labeled by route, in 'answer'; the
+        per-route results ride along in 'answers_by_route'. If one route
+        fails, the other's answer is returned with a plain note that the
+        failed route produced none — the missing answer is never
+        fabricated. If both fail, the result is an honest error."""
+        started = time.time()
+        api = self._api_engine().ask(prompt, model=model, timeout_s=timeout_s)
+        api.setdefault("route", "api")
+        web = self._ask_gemini_browser(prompt, model=model, timeout_s=timeout_s)
+        by_route = {
+            label: {k: res.get(k) for k in ("status", "answer", "error", "elapsed_s")}
+            for label, res in (("api", api), ("browser", web))
+        }
+        api_ok, web_ok = self._route_served(api), self._route_served(web)
+
+        def section(label, res):
+            if res.get("answer"):
+                return f"[Gemini — {label} route]\n{res['answer']}"
+            return f"[Gemini — {label} route]\n(Gemini declined to answer: {res.get('error') or 'refused'})"
+
+        if api_ok and web_ok:
+            status = "ok" if "ok" in (api["status"], web["status"]) else "refused"
+            answer = section("API", api) + "\n\n" + section("browser", web)
+            error = None
+        elif api_ok or web_ok:
+            good, bad, good_label, bad_label = (
+                (api, web, "API", "browser") if api_ok else (web, api, "browser", "API")
+            )
+            status = good["status"]
+            # The note stays one plain line (see _one_line); the failed
+            # route's full error still rides along in answers_by_route.
+            detail = self._one_line(bad.get("error") or bad.get("status")) or "no answer"
+            answer = (good.get("answer") or "") + (
+                f"\n\n[Note: the {bad_label} route failed ({detail}); "
+                f"only the {good_label} route's answer is shown.]"
+            )
+            error = None
+            log(f"ask gemini (both): {bad_label} route failed ({bad.get('status')}: {detail}); returning the {good_label} answer only")
+        else:
+            status = "error"
+            answer = None
+            error = (
+                f"both Gemini routes failed — api: {self._one_line(api.get('error') or api.get('status'))}; "
+                f"browser: {self._one_line(web.get('error') or web.get('status'))}"
+            )
+            log(f"ask gemini (both): both routes failed — {error}")
+        return {
+            "engine": "gemini",
+            "status": status,
+            "answer": answer,
+            "error": error,
+            "elapsed_s": round(time.time() - started, 2),
+            "route": "both",
+            "answers_by_route": by_route,
+        }
+
+    def _gemini_status(self):
+        if not self._gemini_use_api():
+            st = self._engine("gemini_browser").status()
+            st.setdefault("route", "browser")
+            return st
+        st = self._api_engine().status()
+        if is_auth_failure(st):
+            log(f"gemini status: API failed to authenticate ({st.get('detail')}); reporting the browser route instead (GeminiUseAPI fallback)")
+            fb = self._engine("gemini_browser").status()
+            fb.setdefault("route", "browser")
+            fb["detail"] = f"API route failed to authenticate ({st.get('detail')}); browser route: {fb['detail']}"
+            return fb
+        st.setdefault("route", "api")
+        return st
 
     # -- tools -------------------------------------------------------------
     def panel_status(self):
@@ -138,7 +319,7 @@ class Panel:
                 out[name] = {"engine": name, "state": "unavailable", "detail": "disabled in config", "elapsed_s": 0.0}
                 continue
             try:
-                out[name] = self._engine(name).status()
+                out[name] = self._gemini_status() if name == "gemini" else self._engine(name).status()
             except Exception as exc:
                 out[name] = {"engine": name, "state": "error", "detail": f"status check raised: {exc}", "elapsed_s": 0.0}
             log(f"status {name}: {out[name]['state']} — {out[name]['detail']}")
@@ -147,9 +328,62 @@ class Panel:
     def ask_gemini(self, prompt, model=None, timeout_s=300):
         if self._disabled("gemini"):
             return {"engine": "gemini", "status": "unavailable", "answer": None, "error": "disabled in config", "elapsed_s": 0.0}
-        res = self._engine("gemini").ask(prompt, model=model, timeout_s=timeout_s)
-        log(f"ask gemini -> {res['status']} ({res['elapsed_s']}s)")
+        if not self._gemini_use_api():
+            res = self._ask_gemini_browser(prompt, model=model, timeout_s=timeout_s)
+            log(f"ask gemini -> {res['status']} via browser route (GeminiUseAPI=false) ({res['elapsed_s']}s)")
+            return res
+        route_mode = self._gemini_route()
+        if route_mode == "browser-first":
+            return self._ask_gemini_browser_first(prompt, model=model, timeout_s=timeout_s)
+        if route_mode == "both":
+            res = self._ask_gemini_both(prompt, model=model, timeout_s=timeout_s)
+            log(f"ask gemini -> {res['status']} via both routes (GeminiRoute=both) ({res['elapsed_s']}s)")
+            return res
+        res = self._api_engine().ask(prompt, model=model, timeout_s=timeout_s)
+        if is_auth_failure(res):
+            log(f"ask gemini: API failed to authenticate ({res.get('error')}); falling back to the browser route (GeminiUseAPI rule)")
+            fb = self._ask_gemini_browser(prompt, model=model, timeout_s=timeout_s)
+            fb["api_error"] = res.get("error")
+            log(f"ask gemini -> {fb['status']} via browser fallback ({fb['elapsed_s']}s)")
+            return fb
+        res.setdefault("route", "api")
+        log(f"ask gemini -> {res['status']} via api route ({res['elapsed_s']}s)")
         return res
+
+    # -- login (CLI only; sign-in is Sammey1995's supervised step) ------------------
+    def login(self, name, supplied_code=None, code_prompt=None):
+        """Supervised browser sign-in for one AI. Gemini's browser route has
+        a real flow (google_login). ChatGPT and Perplexity sign in inside
+        their own servers' browsers, which the driver does not drive — for
+        them this reports their session state and whether credentials are
+        registered, and leaves the actual sign-in to Sammey1995 in that window."""
+        if name == "gemini":
+            if self._disabled("gemini"):
+                return {"engine": "gemini", "action": "login", "status": "unavailable", "detail": "disabled in config", "elapsed_s": 0.0}
+            return self._engine("gemini_browser").login(supplied_code=supplied_code, code_prompt=code_prompt)
+        creds = self._load_panel_credentials()
+        registered = bool(creds and creds[name].has_credentials)
+        if self._disabled(name):
+            st = {"state": "unavailable", "detail": "disabled in config"}
+        else:
+            try:
+                st = self._engine(name).status()
+            except Exception as exc:
+                st = {"state": "error", "detail": f"status check raised: {exc}"}
+        if st["state"] == "ready":
+            detail = "already signed in — the session in that engine's own browser is live"
+            status = "ok"
+        else:
+            detail = (
+                f"sign-in for {name} happens in that engine's own browser window, which the "
+                f"driver does not drive — sign in there yourself (Perplexity: always 'Continue "
+                f"with Google'). Current state: {st['state']} — {st['detail']}. "
+                f"Credentials registered in credentials.conf: {'yes' if registered else 'no'} "
+                f"(registered values are used by the Gemini browser flow today; the {name} "
+                f"servers own their browsers)"
+            )
+            status = "needs_manual"
+        return {"engine": name, "action": "login", "status": status, "detail": detail, "elapsed_s": 0.0}
 
     def ask_chatgpt(self, prompt, new_chat=False, timeout_s=300):
         if self._disabled("chatgpt"):
@@ -183,12 +417,12 @@ class Panel:
 TOOLS = [
     {
         "name": "ask_gemini",
-        "description": "Ask Google Gemini a question via the Gemini API connector. Returns the common response object {engine, status, answer, error, elapsed_s}; status is one of ok|error|refused|needs_signin|unavailable.",
+        "description": "Ask Google Gemini a question. Routing follows credentials.conf: GeminiUseAPI=false uses the browser route (gemini.google.com web session) directly. With GeminiUseAPI=true (default), the GeminiRoute setting picks the strategy: 'api-first' (default) uses the API connector and falls back to the browser route automatically ONLY when the API fails to authenticate; 'browser-first' uses the browser route first and falls back to the API when the browser route fails; 'both' asks BOTH routes and returns both answers labeled by route (plus a per-route breakdown in 'answers_by_route'), or the surviving answer with a note when one route fails. The result's 'route' field says which route served it ('api', 'browser', or 'both'); a fallback result also carries 'api_error' or 'browser_error'. Returns the common response object {engine, status, answer, error, elapsed_s}; status is one of ok|error|refused|needs_signin|unavailable.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "The question or instruction"},
-                "model": {"type": "string", "description": "Optional Gemini model name"},
+                "model": {"type": "string", "description": "Optional Gemini model name (API route only)"},
                 "timeout_s": {"type": "integer", "default": 300},
             },
             "required": ["prompt"],
@@ -336,6 +570,10 @@ def main(argv=None):
     ask_p.add_argument("--new-chat", action="store_true")
     ask_p.add_argument("--timeout", type=int, default=300)
     ask_p.add_argument("--json", action="store_true")
+    login_p = sub.add_parser("login", help="supervised browser sign-in for one AI (Gemini browser route runs the Google login flow; ChatGPT/Perplexity report how their sign-in works)")
+    login_p.add_argument("engine", choices=ENGINES)
+    login_p.add_argument("--code", help="a 2FA code you already received (e.g. the text-message code) to finish the login with")
+    login_p.add_argument("--json", action="store_true")
     sub.add_parser("serve", help="run the MCP server on stdio")
     sub.add_parser("version", help="print version")
     args = parser.parse_args(argv)
@@ -349,6 +587,19 @@ def main(argv=None):
         return 2
     panel = Panel()
     try:
+        if args.cmd == "login":
+            def _prompt_code():
+                try:
+                    return input("Enter the 2FA code from the text message (blank to stop): ").strip() or None
+                except EOFError:
+                    return None
+
+            res = panel.login(args.engine, supplied_code=args.code, code_prompt=_prompt_code)
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                print(f"[{res['engine']}] login: {res['status']} — {res['detail']}")
+            return 0 if res["status"] == "ok" else 1
         if args.cmd == "serve":
             serve(panel)
             return 0
