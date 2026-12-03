@@ -42,5 +42,13 @@ if [ ! -f "$TARGET/driver/config.json" ]; then
 else
   echo "kept existing $TARGET/driver/config.json"
 fi
+
+if [ ! -f "$TARGET/driver/credentials.conf" ]; then
+  cp "$TARGET/driver/credentials.example.conf" "$TARGET/driver/credentials.conf"
+  chmod 600 "$TARGET/driver/credentials.conf"
+  echo "wrote $TARGET/driver/credentials.conf (mode 600, empty placeholders) — fill in browser-login credentials yourself if you want them; never commit or share this file"
+else
+  echo "kept existing $TARGET/driver/credentials.conf"
+fi
 echo "installed to $TARGET"
 echo "try:  python3 $TARGET/panel.py status"

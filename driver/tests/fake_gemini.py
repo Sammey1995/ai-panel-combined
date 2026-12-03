@@ -17,5 +17,11 @@ def cmd_ask(model, prompt):
     if "RATEME" in prompt:
         print("error: HTTP 429 Too Many Requests: quota exceeded", file=sys.stderr)
         return 1
+    if "NOKEY" in prompt:
+        print("error: no gemini api key configured for this account", file=sys.stderr)
+        return 1
+    if "BADKEY" in prompt:
+        print("error: HTTP 403 PERMISSION_DENIED: API key not valid", file=sys.stderr)
+        return 1
     print(f"FAKE GEMINI ANSWER (model={model}): {prompt}")
     return 0
