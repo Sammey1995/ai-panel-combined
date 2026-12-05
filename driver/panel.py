@@ -51,10 +51,18 @@ def log(msg):
             with open(_log_file, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except Exception:
+            # Logging is diagnostic only: a log file that cannot be
+            # written (read-only tempdir, odd permissions on a locked-
+            # down install) must never take down the panel call it was
+            # merely describing.
             pass
 
 
 def _expand(value):
+    # Config files are shared verbatim across machines and users, so
+    # paths are written with the portable "{HOME}" token (expanded
+    # first, below) instead of a literal home directory; expanduser /
+    # expandvars then handle any "~" or $VAR forms written by hand.
     if isinstance(value, str):
         value = value.replace("{HOME}", os.path.expanduser("~"))
         return os.path.expandvars(os.path.expanduser(value))
@@ -113,6 +121,11 @@ def load_config():
             try:
                 with open(path, encoding="utf-8") as fh:
                     cfg = json.load(fh)
+                # JSON round-trip = a deep copy: merging a user config
+                # must never mutate the module-level DEFAULT_CONFIG,
+                # or one Panel's config would leak into every later
+                # Panel in the same process (the MCP server is long-
+                # lived and builds Panels repeatedly).
                 merged = json.loads(json.dumps(DEFAULT_CONFIG))
                 for key, value in cfg.items():
                     if isinstance(value, dict) and isinstance(merged.get(key), dict):
@@ -135,6 +148,10 @@ class Panel:
         self._credentials_error = None
 
     def _engine(self, name):
+        # Engines are built lazily, on first use: constructing one can
+        # spawn subprocesses or a browser, so asking about one engine
+        # must never pay the startup cost — or the failure modes — of
+        # the others.
         if name not in self._engines:
             cfg = self.config.get(name, {})
             cls = {
@@ -400,6 +417,10 @@ class Panel:
         return res
 
     def close(self):
+        # Best-effort by design: one engine's broken close (a dead
+        # subprocess, an already-gone browser) must not stop the
+        # remaining engines from closing, or turn shutdown itself
+        # into an error the caller has to handle.
         for engine in self._engines.values():
             close = getattr(engine, "close", None)
             if close:
@@ -524,6 +545,12 @@ def serve(panel):
                 except Exception as exc:
                     send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}})
 
+            # Each call runs on its own thread: an ask can take
+            # minutes, and handling it inline would freeze the stdio
+            # loop behind it — the host's pings and any further
+            # requests would go unanswered until the slowest engine
+            # finished. send() is lock-guarded because these threads
+            # all share the one stdout stream.
             threading.Thread(target=run, daemon=True).start()
         elif mid is not None:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}})

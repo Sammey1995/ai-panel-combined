@@ -114,6 +114,10 @@ class PerplexityEngine:
             "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         try:
+            # Write-then-replace, never write in place: this file is
+            # read back at every engine start, and a crash or power
+            # loss mid-write would otherwise leave a truncated cache
+            # that reads as corrupt state instead of a route.
             tmp = self._state_path() + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(state, fh, indent=1)
@@ -237,6 +241,9 @@ class PerplexityEngine:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        # Give Xvfb a moment to actually create its socket: returning
+        # immediately would let the server launch against a display
+        # that does not exist yet and fail for a purely timing reason.
         time.sleep(1.5)
 
     def _ensure_client(self):

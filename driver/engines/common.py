@@ -6,6 +6,12 @@ STATUSES = ("ok", "error", "refused", "needs_signin", "unavailable")
 
 
 def response(engine, status, answer=None, thread=None, sources=None, error=None, started=None):
+    # The one response shape every engine returns, so callers (Panel,
+    # CLI, MCP front door) never guess which keys an engine provides.
+    # thread/sources are added only when they carry something: presence
+    # of the key is the signal, so consumers test for the key rather
+    # than for an empty list. elapsed_s is 0.0 when the caller did not
+    # supply a start time (synthetic/unavailable replies).
     out = {
         "engine": engine,
         "status": status,

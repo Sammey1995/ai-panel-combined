@@ -316,6 +316,64 @@ class CredentialsConfTests(unittest.TestCase):
         with self.assertRaises(CredentialsError):
             self._load("GeminiUse2FAGoogle=5\n")
 
+    def _load_with_log(self, text):
+        """load_credentials with a log collector, for warning tests."""
+        from driver import credentials
+        path = write_conf(text)
+        messages = []
+        with mock.patch.dict(os.environ, {"PANEL_CREDENTIALS": path}):
+            settings = credentials.load_credentials(log=messages.append)
+        return settings, messages
+
+    def test_duplicate_key_warns_and_last_wins(self):
+        # A hand-edited file can grow a duplicated key by copy-paste
+        # (e.g. a password rotation that adds the new line and leaves
+        # the old). The parser keeps last-wins, but must SAY so through
+        # the log — and the warning may name the key only, never a value.
+        settings, messages = self._load_with_log(
+            "GeminiLogin='first@x.y'\n"
+            "GeminiLogin='second@x.y'\n"
+        )
+        self.assertEqual(settings["gemini"].username, "second@x.y")
+        warnings = [m for m in messages if "duplicate" in m.lower()]
+        self.assertTrue(warnings, messages)
+        self.assertIn("GeminiLogin", warnings[0])
+        self.assertNotIn("first@x.y", warnings[0])
+        self.assertNotIn("second@x.y", warnings[0])
+
+    def test_no_duplicate_no_warning(self):
+        # The duplicate warning must not cry wolf on a clean file.
+        _, messages = self._load_with_log(
+            "GeminiLogin='only@x.y'\nGeminiPass='pw'\n"
+        )
+        self.assertFalse([m for m in messages if "duplicate" in m.lower()], messages)
+
+    def test_bare_value_with_hash_survives(self):
+        # A # glued to a bare value is part of the value (passwords and
+        # API keys contain #); only a whitespace-led # starts a comment.
+        settings = self._load("GeminiPass=pass#word#2\n")
+        self.assertEqual(settings["gemini"].password, "pass#word#2")
+
+    def test_quoted_value_with_hash_still_parses(self):
+        settings = self._load("GeminiPass='pa#ss # word'\n")
+        self.assertEqual(settings["gemini"].password, "pa#ss # word")
+
+    def test_bare_trailing_comment_still_stripped(self):
+        # The documented format: a trailing comment after whitespace is
+        # still a comment on bare values.
+        settings = self._load("GeminiLogin=user@example.com # the main account\n")
+        self.assertEqual(settings["gemini"].username, "user@example.com")
+
+    def test_comment_lines_still_ignored(self):
+        # Whole-line comments are skipped even when they look like
+        # assignments — the commented-out line must not win or raise.
+        settings = self._load(
+            "# GeminiLogin='nobody@x.y'\n"
+            "GeminiLogin='real@x.y'\n"
+            "# just a note\n"
+        )
+        self.assertEqual(settings["gemini"].username, "real@x.y")
+
     def test_totp_windows_batch_shim_goes_through_cmd(self):
         # On Windows the machine TOTP route is a .cmd shim (CreateProcess
         # cannot launch one directly): generate_totp_code must route it
@@ -731,6 +789,10 @@ class _ProbeLoc:
 
 
 class _ProbePage:
+    """Minimal Playwright-page stand-in for signed_in() tests: the
+    test supplies visible_fn(selector) -> bool, so each test scripts
+    exactly which decisive selectors the "page" shows."""
+
     def __init__(self, visible_fn):
         self.url = "https://gemini.google.com/app"
         self._visible_fn = visible_fn
@@ -902,6 +964,12 @@ class GeminiSignedInSlowShellTests(unittest.TestCase):
 
 
 class _AskLoc:
+    """Locator stand-in for ask() tests. is_visible() simulates the
+    starved-renderer shells the ask path exists for: an element only
+    "appears" when the caller's timeout reaches the page state's
+    *_min_ms threshold, so a test can prove the patient passes see
+    what the brisk passes cannot."""
+
     def __init__(self, page, selector):
         self._page = page
         self._selector = selector
@@ -1466,7 +1534,10 @@ class GeminiWorkerDaemonRobustnessTests(unittest.TestCase):
     """The resident daemon must survive a client that vanishes
     mid-request: the error reply to a dead socket raised BrokenPipeError
     out of the accept loop and killed the daemon (and its browser
-    session) on the S24, Dec 2 2026."""
+    session) on the S24, Dec 2 2026. (The test itself was de-flaked on
+    Dec 4 2026 — it had raced the daemon's bind/listen gap and guessed
+    the daemon's progress with a fixed sleep; see the comments inside
+    the test.)"""
 
     def test_dead_client_does_not_kill_the_daemon(self):
         import socket as socket_mod
@@ -1476,37 +1547,77 @@ class GeminiWorkerDaemonRobustnessTests(unittest.TestCase):
         import driver.engines.gemini_web_worker as gww
 
         class _StubSession:
+            def __init__(self):
+                # Set the moment the doomed dispatch has run, so the
+                # test can wait until the daemon has actually taken the
+                # dead client's request — and is about to attempt the
+                # error reply to a socket whose owner is gone — instead
+                # of guessing that moment with a fixed sleep.
+                self.dispatch_ran = threading.Event()
+
             def open(self):
                 return None
 
             def signed_in(self):
                 time.sleep(0.3)  # let the client finish vanishing
+                self.dispatch_ran.set()
                 raise RuntimeError("boom")
 
             def close(self):
                 return None
 
-        holder = gww._SessionHolder(_StubSession())
+        def connect_when_listening(path, deadline_s=10):
+            # The socket FILE appears at bind(), a moment before the
+            # daemon thread calls listen() (a chmod sits between them);
+            # a connect() landing in that window is refused with
+            # ECONNREFUSED even though the daemon is perfectly healthy.
+            # That bind/listen gap was this test's flake on the Mint VM
+            # (Dec 2 2026: intermittent ConnectionRefusedError, passing
+            # on rerun): the old code waited only for the file to exist
+            # and then connected exactly once, so the refusal failed
+            # the test. Retry until the daemon is actually accepting,
+            # bounded by a deadline: here a refused connect means "not
+            # listening YET", never "daemon dead" — daemon death is
+            # what the request/response exchanges below prove or
+            # disprove, and if the daemon really never comes up this
+            # helper re-raises the last error at the deadline and the
+            # test still fails, as it should.
+            deadline = time.time() + deadline_s
+            while True:
+                sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+                try:
+                    sock.connect(path)
+                    return sock
+                except OSError:
+                    sock.close()
+                    if time.time() >= deadline:
+                        raise
+                    time.sleep(0.025)
+
+        stub = _StubSession()
+        holder = gww._SessionHolder(stub)
         sock_path = os.path.join(self._tmp_dir(), "gw.sock")
         thread = threading.Thread(target=gww._serve_socket, args=(holder, sock_path), daemon=True)
         thread.start()
-        deadline = time.time() + 10
-        while not os.path.exists(sock_path):
-            self.assertLess(time.time(), deadline)
-            time.sleep(0.05)
 
         # Client 1: ask a question whose dispatch raises, then vanish
         # without reading the reply.
-        gone = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
-        gone.connect(sock_path)
+        gone = connect_when_listening(sock_path)
         gone.sendall(b'{"id": 1, "op": "signed_in"}\n')
         gone.close()
-        time.sleep(0.8)  # the daemon has hit the dead socket by now
+        # Wait until the daemon has run the doomed dispatch. Its very
+        # next step is the error reply to client 1's dead socket — the
+        # exact send that used to kill the daemon — and the accept loop
+        # serves connections strictly one at a time, so it cannot
+        # answer client 2 before it has survived that send. The old
+        # fixed sleep(0.8) here guessed at this timing; on a loaded
+        # machine the guess and the daemon's progress could drift
+        # apart, which is the second half of the original flake.
+        self.assertTrue(stub.dispatch_ran.wait(timeout=10))
 
         # Client 2: the daemon must still be serving.
-        alive = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        alive = connect_when_listening(sock_path)
         alive.settimeout(10)
-        alive.connect(sock_path)
         alive.sendall(b'{"id": 2, "op": "open"}\n')
         buf = b""
         while b"\n" not in buf:
@@ -1519,9 +1630,8 @@ class GeminiWorkerDaemonRobustnessTests(unittest.TestCase):
         self.assertTrue(reply["result"])
 
         # Clean stop so the thread and socket file go away.
-        stop = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        stop = connect_when_listening(sock_path)
         stop.settimeout(10)
-        stop.connect(sock_path)
         stop.sendall(b'{"id": 3, "op": "shutdown"}\n')
         stop.recv(4096)
         stop.close()

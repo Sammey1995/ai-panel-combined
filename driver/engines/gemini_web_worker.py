@@ -49,6 +49,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from driver.engines.gemini_web import PlaywrightGeminiSession  # noqa: E402
 
+# One request line past this size is a garbled stream, not a request:
+# refuse it rather than buffer without bound waiting for its newline.
+# The engine side enforces the same cap on replies.
 _MAX_LINE = 32 * 1024 * 1024
 
 

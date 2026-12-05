@@ -140,6 +140,9 @@ DEFAULT_GEMINI_ROUTE = GEMINI_ROUTE_API_FIRST
 
 DEFAULT_TOTP_COMMAND = ["oauthgen", "Google"]
 
+# The lookarounds refuse to carve six digits out of a LONGER number:
+# a TOTP shim's output can carry timestamps, phone fragments, or other
+# long digit runs, and a substring of one of those is not a code.
 _CODE_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 _TRUE_WORDS = ("true", "yes", "1", "on")
 _FALSE_WORDS = ("false", "no", "0", "off")
@@ -217,13 +220,27 @@ def _unquote(raw, source, lineno, key):
         if end <= 0:
             raise CredentialsError(f"{source}:{lineno}: unterminated quoted value for {key}")
         return raw[1:end]
-    # Bare value: a trailing # comment is allowed on bare values only.
-    return raw.split("#", 1)[0].strip()
+    # Bare value: a trailing # comment is allowed on bare values only,
+    # but ONLY when the # follows whitespace (the shell convention:
+    # `Key=value # note` comments, `Key=pass#word` does not). The old
+    # code split on ANY #, so a bare password or key containing a #
+    # glued to the value was silently truncated — the login flow then
+    # typed a different credential than the owner wrote, and the
+    # sign-in failed with no hint why. A # at the very start of a bare
+    # value is part of the value too: whole-line comments are handled
+    # by the line loop in parse_credentials_text, never here. (Quoted
+    # values were never affected — their content runs to the last
+    # quote, so a # inside quotes already survived.)
+    comment = re.search(r"\s+#", raw)
+    if comment:
+        return raw[:comment.start()].strip()
+    return raw
 
 
-def parse_credentials_text(text, source="<credentials>"):
+def parse_credentials_text(text, source="<credentials>", log=None):
     """Parse assignment lines into {key: value-string}. Raises
-    CredentialsError naming the offending line."""
+    CredentialsError naming the offending line. When log is given,
+    a duplicated key is reported through it (see the note in the loop)."""
     values = {}
     for lineno, raw_line in enumerate(text.splitlines(), 1):
         line = raw_line.strip()
@@ -237,6 +254,21 @@ def parse_credentials_text(text, source="<credentials>"):
         key = key.strip()
         if not key:
             raise CredentialsError(f"{source}:{lineno}: empty key")
+        if key in values and log:
+            # This file is edited by hand, and a duplicated key is the
+            # classic copy-paste accident (e.g. rotating a password by
+            # adding the new line and forgetting the old one). The old
+            # code silently kept the LAST assignment, so the owner
+            # could fix the line he was looking at and still sign in
+            # with the stale one — or vice versa — with no clue. The
+            # last-wins semantics stay (changing which value wins could
+            # break a sign-in that works today); only the silence goes.
+            # The warning names the KEY only: values in this file are
+            # secrets, and this module never logs them anywhere.
+            log(
+                f"credentials: WARNING {source}:{lineno}: duplicate key {key!r} — "
+                "the later assignment wins; the earlier one is ignored"
+            )
         values[key] = _unquote(raw_val, source, lineno, key)
     return values
 
@@ -327,7 +359,11 @@ def load_credentials(log=None):
             text = fh.read()
     except Exception as exc:
         raise CredentialsError(f"credentials file {path} is unreadable: {exc}")
-    values = parse_credentials_text(text, source=path)
+    values = parse_credentials_text(text, source=path, log=log)
+    # Permissions are warn-only, never a refusal: this file is the
+    # owner's own hand-edited config, and breaking his sign-in over a
+    # loose mode would punish him for the risk instead of surfacing
+    # it. The warning goes to the log; the panel keeps working.
     if os.name == "posix":
         try:
             mode = os.stat(path).st_mode & 0o777
@@ -431,6 +467,10 @@ def generate_totp_code(command=None, timeout_s=15):
         if text:
             matches = _CODE_RE.findall(text)
             if matches:
+                # The LAST match: the command prints a label line
+                # ("Name: CODE"), and any earlier digit groups in its
+                # output (account names, years, counters) are not the
+                # code — the code is what the command ends with.
                 return matches[-1]
         if attempt == 0:
             time.sleep(3)

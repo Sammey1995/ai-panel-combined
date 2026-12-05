@@ -94,6 +94,11 @@ class ChatGPTEngine:
         try:
             parsed = json.loads(text)
         except ValueError:
+            # Some server builds answer status in plain text rather
+            # than JSON. An unparseable reply is treated as "not
+            # proven ready" (needs_signin below) instead of an error:
+            # the ready flag is the only signal trusted, and its
+            # absence must fail toward the honest manual step.
             parsed = {}
         if parsed.get("ready"):
             return {
@@ -144,6 +149,12 @@ class ChatGPTEngine:
         return response(ENGINE, status, answer=answer, started=started)
 
     def _send(self, client, prompt, timeout_s):
+        # Two different timeouts, deliberately: the tool's own timeout
+        # (capped at 600s, the server's practical ceiling) is what
+        # should report a slow answer, so the transport timeout is
+        # padded 60s beyond the caller's budget — if the transport
+        # fired first, the caller would get a bare MCP timeout and
+        # lose whatever the tool was about to say.
         text, result = client.call_tool(
             "chatgpt_send_and_get_response",
             {"message": prompt, "timeout": int(min(timeout_s, 600))},

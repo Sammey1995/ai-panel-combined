@@ -137,6 +137,10 @@ class GeminiEngine:
         path = os.path.expandvars(os.path.expanduser(self.script or ""))
         if not path or not os.path.isfile(path):
             return None
+        # Loaded by path under a private module name: the vendored
+        # script is not an installed package, and a plain "gemini"
+        # name could collide with (or be shadowed by) an unrelated
+        # module already in sys.modules.
         spec = importlib.util.spec_from_file_location("panel_vendored_gemini", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -166,6 +170,10 @@ class GeminiEngine:
                 "detail": "API reachable, credential accepted",
                 "elapsed_s": round(time.time() - started, 2),
             }
+        # The vendored CLI prints any progress chatter before the
+        # failure; the LAST line is the operative error (the same
+        # convention ask() uses), and it is the line is_auth_failure()
+        # must see for the fallback decision to be correct.
         detail = (err.getvalue() or "models call failed").strip().splitlines()
         detail = detail[-1] if detail else "models call failed"
         state = "unavailable" if "no gemini api key" in detail.lower() or "429" in detail else "error"

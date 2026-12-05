@@ -49,6 +49,11 @@ class McpClient:
             text=True,
             encoding="utf-8",
             errors="replace",
+            # Line buffering (only meaningful in text mode): the
+            # protocol is one JSON object per line, so a request must
+            # reach the server when its newline is written — with block
+            # buffering a small request could sit in our buffer while
+            # both sides wait on each other.
             bufsize=1,
         )
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -76,6 +81,9 @@ class McpClient:
                     stream.close()
             except Exception:
                 pass
+        # Fail every in-flight request explicitly: without this, a
+        # caller whose server just died would sit out its full request
+        # timeout waiting for a reply that can never arrive.
         with self._lock:
             pending, self._pending = self._pending, {}
         for entry in pending.values():
@@ -133,6 +141,10 @@ class McpClient:
 
     def request(self, method, params=None, timeout=120):
         self.start()
+        # Register the pending entry BEFORE sending: a fast server can
+        # reply within the gap, and the reader thread drops replies
+        # with no pending entry — registering after the send would
+        # race the reply and lose a perfectly good answer.
         with self._lock:
             rid = self._next_id
             self._next_id += 1
@@ -153,6 +165,10 @@ class McpClient:
         return entry["result"]
 
     def notify(self, method, params=None):
+        # Notifications are fire-and-forget by protocol (no reply is
+        # ever coming), so a dead pipe here must not fail the caller —
+        # e.g. initialize() has already succeeded by the time it sends
+        # notifications/initialized.
         try:
             self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
         except Exception:
@@ -198,4 +214,7 @@ def wait_until(predicate, timeout_s, interval=0.25):
         if predicate():
             return True
         time.sleep(interval)
+    # One last check after the deadline rather than a bare False: the
+    # predicate may have turned true during the final sleep, and
+    # reporting failure then would be a timing technicality, not a fact.
     return predicate()

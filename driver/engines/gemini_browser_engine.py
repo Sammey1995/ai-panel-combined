@@ -130,6 +130,10 @@ class _WorkerSession:
             except queue.Empty:
                 break
             if msg.get("id") != rid:
+                # Not this call's reply: the worker answers in order,
+                # so a mismatched id is a late reply to an op that
+                # already timed out. Discarding it keeps a stale
+                # result from being mistaken for this op's answer.
                 continue
             if msg.get("ok"):
                 return msg.get("result")
@@ -219,6 +223,10 @@ class _DaemonSession:
                 if not chunk:
                     break
                 buf += chunk
+                # A reply past this cap is a garbled stream, not an
+                # answer: fail instead of buffering without bound
+                # while waiting for a newline that may never come.
+                # (The worker enforces the same cap on requests.)
                 if len(buf) > 32 * 1024 * 1024:
                     raise RuntimeError("gemini worker daemon reply too large")
         line = buf.split(b"\n", 1)[0]

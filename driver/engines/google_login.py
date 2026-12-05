@@ -115,11 +115,18 @@ class GoogleLoginFlow:
         return False
 
     def _at_code_screen(self, text):
+        # Grouping is pinned with explicit parentheses (and binds
+        # tighter than or): the first three are whole phrases that
+        # only appear on a code screen, while "authenticator" alone
+        # also appears on the method-choice screen — it counts only
+        # together with "code". The parentheses keep a future edit
+        # that adds a clause from silently regrouping the pair and
+        # rerouting this screen test to the wrong branch.
         return (
             "enter the 6-digit code" in text
             or "enter the code" in text
             or "verification code" in text
-            or "authenticator" in text and "code" in text
+            or ("authenticator" in text and "code" in text)
             or "text message with" in text
         )
 
@@ -219,8 +226,15 @@ class GoogleLoginFlow:
 
             # 2FA method-choice screen. (Google's current wording is
             # 'Choose how you want to sign in'; the older phrasings stay
-            # covered by the other clauses.)
-            if "choose how" in text or "2-step verification" in text and "authenticator" in text and "text" in text:
+            # covered by the other clauses.) The grouping is pinned
+            # with explicit parentheses: "choose how" alone identifies
+            # the screen, but the older wording needs all three markers
+            # together as one unit — "2-step verification" also appears
+            # in the code screen's own text, which the code branch
+            # below must own. Without the parentheses, a future edit
+            # adding a clause could silently regroup the three markers
+            # and hand this screen to the wrong branch.
+            if "choose how" in text or ("2-step verification" in text and "authenticator" in text and "text" in text):
                 if settings.use2fa_google == 0:
                     return LoginResult(
                         NEEDS_MANUAL,

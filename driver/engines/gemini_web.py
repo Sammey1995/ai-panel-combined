@@ -413,6 +413,10 @@ class PlaywrightGeminiSession:
         from playwright.sync_api import sync_playwright  # ImportError -> caller reports unavailable
 
         self._ensure_display()
+        # setdefault, not assignment: the config's env (e.g. DISPLAY)
+        # supplies values only where the real process environment has
+        # none — a live desktop session's own settings must win over
+        # the install defaults.
         for key, value in self.env.items():
             os.environ.setdefault(key, str(value))
         os.makedirs(self.profile_dir, exist_ok=True)
@@ -792,6 +796,9 @@ class PlaywrightGeminiSession:
         return False
 
     def _generating(self):
+        # The Stop button is the page's own "still streaming" signal:
+        # _await_response consults it so a response whose text pauses
+        # mid-stream is not mistaken for a finished, stable one.
         try:
             return self._page.locator(
                 "button[aria-label*='Stop'], button[aria-label*='stop']"
