@@ -149,6 +149,24 @@ _RESPONSE_COUNT_JS = """(sels) => {
     return document.querySelectorAll(sels.join(",")).length;
 }"""
 
+_USER_TURN_SELECTORS = ("user-query", ".user-query-text", "user-query-content")
+
+_USER_TURNS_JS = """(sels) => {
+    // The conversation's USER turns (the prompts already posted), in
+    // document order: how many there are and the last one's text.
+    // _turn_started compares a post-send read against the pre-send
+    // snapshot to prove a send actually posted a turn. The composer
+    // emptying is NOT that proof (see _turn_started): on the Laptop
+    // VM guest, Dec 5 2026, a reload round's composer cleared — the
+    // send "confirmed" — while no turn ever appeared in the
+    // conversation, and the wait then mistook the previous turn's
+    // answer for this turn's.
+    const els = document.querySelectorAll(sels.join(","));
+    if (!els.length) return {count: 0, last: ""};
+    const el = els[els.length - 1];
+    return {count: els.length, last: (el.innerText || el.textContent || "").trim()};
+}"""
+
 _DISMISS_DIALOG_JS = r"""() => {
     // A visible modal dialog carrying a dismiss control. Gemini's
     // "Try a short break" usage interstitial ("You've been chatting
@@ -350,6 +368,11 @@ class PlaywrightGeminiSession:
         self._pw = None
         self._ctx = None
         self._page = None
+        # The most recent round's pre-send response baseline, kept so
+        # ask() can keep waiting on a still-generating round-1 turn
+        # (with the baseline that turn was sent against) instead of
+        # reloading over its live stream.
+        self._last_baseline = None
 
     # -- lifecycle -----------------------------------------------------------
     @staticmethod
@@ -549,8 +572,53 @@ class PlaywrightGeminiSession:
             if answer:
                 return answer
             if round_no == 1:
+                # Never reload over a turn that is still generating:
+                # the reload tears down the in-flight response stream,
+                # so a slow-but-alive round-1 turn is guaranteed never
+                # to answer, and the ask is pushed into the reload
+                # round whose hazards (stale baseline, unposted turn)
+                # the Dec 5 2026 Laptop VM guest failure ran through
+                # end to end — round 1 hit its 200 s cap mid-stream,
+                # the reload killed the stream, and round 2 returned
+                # the PREVIOUS turn's answer for the new question.
+                # While the page shows active generation, keep waiting
+                # on the live turn with its own baseline instead.
+                if self._last_baseline is not None and self._generating():
+                    self.log("gemini-browser: ask round 1 produced no answer yet but the page is still generating; waiting on the live turn instead of reloading")
+                    answer = self._wait_on_live_turn(budget, started)
+                    if answer:
+                        return answer
+                    if self._generating():
+                        # The budget ran out with the stream still
+                        # live. Reloading now would tear it down, so
+                        # the honest result is no answer — never a
+                        # reload into a live stream.
+                        self.log("gemini-browser: ask gave up: the round 1 turn is still generating and the budget is spent; not reloading over a live stream")
+                        return ""
                 self.log("gemini-browser: ask round 1 produced no answer; reloading the app and retrying")
         return ""
+
+    def _wait_on_live_turn(self, budget, started):
+        """Keep waiting for round 1's still-generating turn, in
+        bounded slices, holding back a reserve so a reload round
+        stays possible if the stream dies without answering. Each
+        slice is a normal baseline-gated wait; when a slice ends
+        because generation stopped, one final short wait collects the
+        answer the stream was carrying (it renders as generation
+        ends) before the caller falls through to the reload round.
+        Returns the answer, or "" when the slices produced none —
+        with the page possibly still generating, which the caller
+        checks before daring a reload."""
+        reserve_s = 45
+        while True:
+            remaining = budget - (time.time() - started)
+            if remaining <= reserve_s:
+                return ""
+            answer = self._await_response(min(15, remaining - reserve_s), self._last_baseline)
+            if answer:
+                return answer
+            if not self._generating():
+                return self._await_response(10, self._last_baseline)
 
     def _ask_once(self, prompt, timeout_s, reload_first=False):
         if reload_first:
@@ -600,7 +668,35 @@ class PlaywrightGeminiSession:
         # _await_response accepts only an answer that belongs to the
         # new turn, never a text the conversation already held (the
         # stale-answer hazard — see _await_response).
-        baseline = self._response_snapshot()
+        if reload_first:
+            # The reload round's snapshot needs more than a single
+            # read: just after a reload the conversation may not have
+            # re-rendered yet, and a snapshot taken then (few or no
+            # response elements) makes the pre-existing answers
+            # "appear" during the wait and register as the new turn's
+            # — the exact stale-answer failure verified live on the
+            # Laptop VM guest, Dec 5 2026 (round 2 handed back "4",
+            # the previous turn's answer, for "What is 3+3?"). Wait
+            # for the rendered conversation to settle and snapshot
+            # THAT; when it never settles, no baseline can be
+            # trusted, so the round honestly does not send at all
+            # rather than risk borrowing an earlier answer.
+            stab_started = time.time()
+            baseline = self._wait_for_conversation_stable(
+                deadline_s=min(60, max(10, timeout_s // 2)))
+            if baseline is None:
+                self.log("gemini-browser: ask round 2 not sent: the conversation never settled after the reload, so no baseline can be trusted")
+                return ""
+            # The stabilization wait is part of this round's budget:
+            # deduct it so the response wait cannot overrun the
+            # caller's window by the time spent settling.
+            timeout_s = max(10, timeout_s - (time.time() - stab_started))
+        else:
+            baseline = self._response_snapshot()
+        # The pre-send user-turn snapshot pairs with the baseline:
+        # _turn_started uses it to prove the send posted a turn.
+        turns_before = self._user_turns_snapshot()
+        self._last_baseline = baseline
         if not self._send_and_confirm(editor, prompt):
             self.log("gemini-browser: ask send never confirmed; composer still holds the prompt")
             return ""
@@ -608,6 +704,16 @@ class PlaywrightGeminiSession:
         # dismiss it before settling into the wait (the wait polls
         # for it too).
         self._dismiss_blocking_dialog()
+        # A confirmed send (the composer emptied) is not proof the
+        # turn started: the Dec 5 reload round's composer cleared
+        # while no turn ever appeared in the conversation, and the
+        # wait that followed could only ever harvest a stale answer
+        # or nothing. Verify a turn actually posted before waiting
+        # on its answer; a send that posted nothing fails the round
+        # here, promptly and honestly.
+        if not self._turn_started(turns_before, baseline, prompt):
+            self.log("gemini-browser: ask send confirmed but no turn started in the conversation; treating the round as unanswered")
+            return ""
         answer = self._await_response(timeout_s, baseline)
         if not answer:
             self.log("gemini-browser: ask turn started but no response text stabilized")
@@ -776,6 +882,120 @@ class PlaywrightGeminiSession:
         Taken before a send so _await_response can tell the new
         turn's answer from whatever the conversation already held."""
         return (self._response_count(), self._response_text())
+
+    def _user_turns_snapshot(self):
+        """(count, last_text) of the conversation's user turns, or
+        None when the read cannot be made at all (evaluate failed or
+        returned an unexpected shape). Callers treat None as "cannot
+        judge" and fail open — an unreadable turn list must never by
+        itself fail an ask whose other gates are sound."""
+        try:
+            result = self._page.evaluate(_USER_TURNS_JS, list(_USER_TURN_SELECTORS))
+        except Exception:
+            return None
+        if isinstance(result, dict) and isinstance(result.get("count"), int):
+            last = result.get("last")
+            return (result["count"], last.strip() if isinstance(last, str) else "")
+        return None
+
+    def _conversation_snapshot(self):
+        """The full rendered-conversation state in one read set:
+        (response_count, response_text, user_turns). The reload
+        round's stabilization poll compares these whole tuples, so a
+        conversation that is still painting in ANY of its parts —
+        responses or the user turns above them — keeps the poll
+        unsettled until the render is actually finished."""
+        count, text = self._response_snapshot()
+        return (count, text, self._user_turns_snapshot())
+
+    def _wait_for_conversation_stable(self, deadline_s=60):
+        """Poll the conversation snapshot until the rendered
+        conversation stops changing, and return the settled response
+        snapshot (count, text) for use as the round's baseline.
+
+        This exists for the reload round: a snapshot taken while the
+        reloaded page is still re-rendering its history understates
+        the conversation (verified live on the Laptop VM guest,
+        Dec 5 2026: the snapshot read an empty conversation, the
+        pre-existing "4" painted in during the wait, and the wait
+        accepted it as the new turn's fresh answer). Three
+        consecutive identical polls are required, and a poll only
+        counts when both reads actually landed (a response count of
+        None, or an unreadable user-turn list, is a page whose
+        render state cannot be judged at all). Returns None when the
+        deadline passes without a settled snapshot — the caller then
+        refuses to send, because an untrusted baseline is exactly
+        how a previous turn's answer gets borrowed."""
+        deadline = time.time() + max(5, deadline_s)
+        last = None
+        streak = 0
+        while True:
+            snap = self._conversation_snapshot()
+            count, _text, turns = snap
+            if count is not None and turns is not None:
+                if snap == last:
+                    streak += 1
+                    if streak >= 3:
+                        return (snap[0], snap[1])
+                else:
+                    streak = 1
+                    last = snap
+            else:
+                streak = 0
+                last = None
+            if time.time() >= deadline:
+                return None
+            try:
+                self._page.wait_for_timeout(1200)
+            except Exception:
+                time.sleep(1.2)
+
+    def _turn_started(self, turns_before, resp_before, prompt, timeout_s=30):
+        """Prove the confirmed send actually posted a turn in the
+        conversation before the caller waits on its answer.
+
+        _send_and_confirm proves only that the composer emptied. On
+        the Laptop VM guest (Dec 5 2026) a reload round's composer
+        cleared while no turn ever appeared in the conversation —
+        the shell took the text and started nothing — and every
+        downstream wait was then meaningless. A turn counts as
+        started when the user-turn count grows past the pre-send
+        snapshot, when the last user turn newly carries the prompt
+        (virtualized lists can swap elements without growing the
+        count), or when the page shows active generation (only a
+        posted turn generates). The check FAILS OPEN — returns True
+        — whenever it cannot judge: no pre-send snapshot, a snapshot
+        that reads empty on a conversation the response baseline
+        proves is not empty (the turn markup is unreadable on this
+        shell), or a post-send read that breaks. Only a readable
+        conversation that plainly gains no turn within the deadline
+        fails the round."""
+        if turns_before is None:
+            return True
+        base_count, base_last = turns_before
+        if base_count == 0 and not base_last and resp_before is not None \
+                and (resp_before[0] or 0) > 0:
+            return True
+        needle = " ".join(prompt.strip().split("\n")[0].split())[:60]
+        deadline = time.time() + max(5, timeout_s)
+        while True:
+            self._dismiss_blocking_dialog()
+            snap = self._user_turns_snapshot()
+            if snap is None:
+                return True
+            count, last = snap
+            if count > base_count:
+                return True
+            if needle and needle in last and (last != base_last or needle not in base_last):
+                return True
+            if self._generating():
+                return True
+            if time.time() >= deadline:
+                return False
+            try:
+                self._page.wait_for_timeout(1000)
+            except Exception:
+                time.sleep(1.0)
 
     def _dismiss_blocking_dialog(self):
         """Dismiss a blocking modal dialog if one is up (Gemini's

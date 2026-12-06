@@ -994,6 +994,21 @@ class _AskLoc:
 
     def is_visible(self, timeout=None):
         st = self._page.state
+        if "Stop" in self._selector:
+            # The page's generation signal (gemini_web._generating).
+            # A slow_answer turn runs its generation clock down one
+            # Stop check at a time; the check that runs it out
+            # renders the pending answer and reports generation
+            # over. Otherwise the static `generating` knob rules.
+            if st.get("gen_checks_left", 0) > 0:
+                st["gen_checks_left"] -= 1
+                return True
+            if st.get("slow_answer") and st.get("pending_response") is not None:
+                st["responses"].append(st["pending_response"])
+                st["pending_response"] = None
+                st["responded"] = True
+                return False
+            return bool(st.get("generating", False))
         kind = self._kind()
         if kind == "editor":
             return (timeout or 0) >= st["editor_min_ms"]
@@ -1071,6 +1086,7 @@ class _AskPage:
                       # served with the send and holds the answer
                       # until dismissed.
                       "responses": None, "prior_response": None,
+                      "user_turns": None,
                       "answer_text": "banana", "block_response": False,
                       "dialog_up": False, "dialog_on_send": False,
                       "pending_response": None}
@@ -1078,6 +1094,10 @@ class _AskPage:
         if self.state["responses"] is None:
             prior = self.state["prior_response"]
             self.state["responses"] = [prior] if prior else []
+        if self.state["user_turns"] is None:
+            # A seeded prior response implies its prompt posted
+            # earlier; the turn list mirrors the response list.
+            self.state["user_turns"] = ["earlier prompt"] if self.state["responses"] else []
         self.keyboard = _AskKeyboard(self)
 
     def do_send(self):
@@ -1085,10 +1105,30 @@ class _AskPage:
         The answer renders immediately — unless it is blocked
         outright, or the break interstitial is up / served with the
         send, in which case it stays pending until the dialog is
-        dismissed (the live Laptop VM guest pattern, Dec 2 2026)."""
+        dismissed (the live Laptop VM guest pattern, Dec 2 2026).
+
+        Knobs for the Dec 5 2026 reload-round defects:
+        `clears_without_turn` — the composer empties (so the send
+        "confirms") but no turn ever posts and no answer can come
+        (the Laptop VM guest's round-2 send); `answer_on_reload` —
+        the turn posts but its answer never renders on this page
+        instance, while the reloaded instance answers normally;
+        `slow_answer` — the turn posts and generation starts, but
+        the answer renders only when generation ends (modeled by
+        the Stop-button checks in _AskLoc.is_visible)."""
         st = self.state
+        prompt_text = st["composer"]
         st["composer"] = ""
+        if st.get("clears_without_turn"):
+            return
+        st["user_turns"].append(prompt_text)
         if st["block_response"]:
+            return
+        if st.get("slow_answer"):
+            st["pending_response"] = st["answer_text"]
+            st["gen_checks_left"] = st.get("gen_checks", 3)
+            return
+        if st.get("answer_on_reload") and not st.get("_reloaded"):
             return
         if st["dialog_on_send"]:
             st["dialog_up"] = True
@@ -1108,11 +1148,32 @@ class _AskPage:
                 self.do_send()
                 return "button"
             return "enter-event" if st["composer"] else ""
+        if expression == gw._USER_TURNS_JS:
+            # The reload re-render lag applies to the turn list too:
+            # a just-reloaded page reads as an empty conversation
+            # until its history paints in (see reload()).
+            if st.get("_render_lag", 0) > 0:
+                st["_render_lag"] -= 1
+                return {"count": 0, "last": ""}
+            turns = st["user_turns"]
+            return {"count": len(turns), "last": turns[-1] if turns else ""}
         if expression == gw._RESPONSE_TEXT_JS:
+            if st.get("_render_lag", 0) > 0:
+                st["_render_lag"] -= 1
+                return ""
             if st.get("response_via_dom_only") and st["responses"]:
                 return st["responses"][-1]
             return ""
         if expression == gw._RESPONSE_COUNT_JS:
+            if st.get("_render_lag", 0) > 0:
+                st["_render_lag"] -= 1
+                return 0
+            if st.get("render_flicker"):
+                # A conversation whose rendered count changes on
+                # every read — the stabilization poll can never
+                # settle on it.
+                st["_flick"] = not st.get("_flick", False)
+                return len(st["responses"]) + (1 if st["_flick"] else 0)
             return len(st["responses"])
         if expression == gw._DISMISS_DIALOG_JS:
             if st["dialog_up"]:
@@ -1137,10 +1198,20 @@ class _AskPage:
     def reload(self, wait_until=None, timeout=None):
         # A reload clears the composer; on shells whose first load's
         # composer was inert it also wires the send (the live S24/S9+
-        # failure the ask retry exists for).
+        # failure the ask retry exists for). `reload_render_lag`
+        # models the Dec 5 2026 re-render: for the first N DOM reads
+        # after the reload the conversation reads as EMPTY — its
+        # history has not painted in yet — and only then do the
+        # pre-existing turns and responses become visible.
         self.state["composer"] = ""
+        self.state["reloads"] = self.state.get("reloads", 0) + 1
+        self.state["_reloaded"] = True
+        if self.state.get("reload_render_lag"):
+            self.state["_render_lag"] = self.state["reload_render_lag"]
         if self.state.get("heals_on_reload"):
             self.state["click_sends"] = True
+        if self.state.get("heals_clears_on_reload"):
+            self.state["clears_without_turn"] = False
 
     def wait_for_timeout(self, ms):
         pass
@@ -1295,6 +1366,116 @@ class GeminiAskDialogAndStaleAnswerTests(unittest.TestCase):
         session = self._session(page)
         self._fast_clock()
         self.assertEqual(session._await_response(10, baseline=(1, "the primes list")), "")
+
+
+class GeminiAskReloadRoundStaleAnswerTests(unittest.TestCase):
+    """The Dec 5, 2026 Laptop VM guest failure, end to end: round 1's
+    turn generated past its cap, the reload round's baseline snapshot
+    was taken before the conversation re-rendered (so the previous
+    turn's "4" registered as fresh), and the round-2 send's composer
+    cleared while no turn ever posted — ask returned "4" for
+    "What is 3+3?" with ok:true. The three-part fix pinned here:
+    (1) the reload round waits for the conversation to settle before
+    snapshotting its baseline, and does not send at all when it
+    never settles; (2) a confirmed send must be followed by a turn
+    actually starting, else the round is unanswered; (3) a turn that
+    is still generating is never reloaded over."""
+
+    def _session(self, page, log=None):
+        import driver.engines.gemini_web as gw
+        session = gw.PlaywrightGeminiSession(
+            profile_dir="/tmp/ask-profile", headless=True, env={},
+            log=log if log is not None else (lambda msg: None))
+        session._ctx = object()  # pretend the browser is already open
+        session._page = page
+        return session
+
+    def _fast_clock(self):
+        import itertools
+        ticks = itertools.count(1000.0, 2.0)
+        time_patcher = mock.patch("time.time", side_effect=lambda: next(ticks))
+        sleep_patcher = mock.patch("time.sleep", side_effect=lambda s: None)
+        time_patcher.start()
+        sleep_patcher.start()
+        self.addCleanup(time_patcher.stop)
+        self.addCleanup(sleep_patcher.stop)
+
+    def test_reload_round_never_returns_previous_turns_answer(self):
+        # The exact Dec 5 shape: the conversation holds turn 1's "4";
+        # every send clears the composer but posts no turn; the
+        # reload's history paints in late. ask must return "" — on
+        # the pre-fix code this returned "4".
+        page = _AskPage(prior_response="4", response_via_dom_only=True,
+                        clears_without_turn=True, reload_render_lag=6)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=120), "")
+        # The baseline round 2 finally sent against was the SETTLED
+        # conversation (turn 1's answer included), not the transient
+        # empty read the lag opened with.
+        self.assertEqual(session._last_baseline, (1, "4"))
+        self.assertEqual(page.state.get("reloads", 0), 1)
+
+    def test_reload_round_answers_once_conversation_settles(self):
+        # Same lag, but the reloaded instance's send works: round 1
+        # clears without posting (fails the turn check), round 2
+        # waits out the paint-in, sends for real, and returns the
+        # NEW turn's own answer.
+        page = _AskPage(prior_response="4", answer_text="6",
+                        response_via_dom_only=True,
+                        clears_without_turn=True, heals_clears_on_reload=True,
+                        reload_render_lag=4)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=120), "6")
+        self.assertEqual(page.state.get("reloads", 0), 1)
+
+    def test_stabilization_waits_out_render_lag(self):
+        page = _AskPage(prior_response="4", response_via_dom_only=True,
+                        reload_render_lag=6)
+        session = self._session(page)
+        self._fast_clock()
+        page.reload()
+        self.assertEqual(session._wait_for_conversation_stable(deadline_s=60), (1, "4"))
+
+    def test_stabilization_fails_closed_when_never_settled(self):
+        # A conversation whose rendered count changes on every read
+        # never settles: the stabilization gives up (None) and the
+        # reload round then refuses to send at all — no turn is
+        # posted against an untrusted baseline.
+        page = _AskPage(prior_response="4", response_via_dom_only=True,
+                        render_flicker=True, clears_without_turn=True)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertIsNone(session._wait_for_conversation_stable(deadline_s=30))
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=120), "")
+        self.assertEqual(page.state.get("reloads", 0), 1)
+        self.assertEqual(page.state["user_turns"], ["earlier prompt"])
+
+    def test_no_reload_while_turn_still_generating(self):
+        # Round 1's turn posts but its answer never renders, and the
+        # page is still generating when the round gives up: ask must
+        # NOT reload (the reload would tear the live stream down) —
+        # it ends with an honest "" and zero reloads.
+        page = _AskPage(prior_response="4", response_via_dom_only=True,
+                        block_response=True, generating=True)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=30), "")
+        self.assertEqual(page.state.get("reloads", 0), 0)
+
+    def test_live_turn_answer_collected_without_reload(self):
+        # The slow-generation case the no-reload rule protects: the
+        # round-1 turn is still streaming at its cap, then finishes.
+        # ask waits on the live turn (never reloads) and returns its
+        # own answer when it lands.
+        page = _AskPage(prior_response="4", answer_text="6",
+                        response_via_dom_only=True, slow_answer=True,
+                        gen_checks=3)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "6")
+        self.assertEqual(page.state.get("reloads", 0), 0)
 
 
 @unittest.skipIf(os.name == "nt", "X11 display handling is POSIX-only")
