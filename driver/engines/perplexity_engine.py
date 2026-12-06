@@ -333,7 +333,10 @@ class PerplexityEngine:
         note = self._route_note()
         if note:
             st["route"] = note
-            st["detail"] = f"{st['detail']} (via the non-root-user failsafe: the server runs as '{self._route['user']}' because its browser dies at launch as the standard user on this device)"
+            # Durable rule: never launch Chromium as root inside a proot —
+            # as fake-root it dies at launch (the Dec 5, 2026 S10 finding);
+            # it only runs as the unprivileged browser user named here.
+            st["detail"] = f"{st['detail']} (via the non-root-user failsafe: the server runs as '{self._route['user']}' because its browser dies at launch when run as root (fake-root inside this device's proot) and only runs as the unprivileged browser user)"
         return st
 
     def _status_once(self):
