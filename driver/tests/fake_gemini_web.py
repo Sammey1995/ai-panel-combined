@@ -82,6 +82,7 @@ class FakeGeminiSession:
         self._signed_calls = 0
         self.opened = False
         self.asked = []
+        self.asked_models = []  # the model kwarg of each ask, in order
         self.closed = False
 
     def open(self):
@@ -95,8 +96,9 @@ class FakeGeminiSession:
             return True
         return self._signed
 
-    def ask(self, prompt, timeout_s=300):
+    def ask(self, prompt, timeout_s=300, model=None):
         self.asked.append(prompt)
+        self.asked_models.append(model)
         return self._answer
 
     def login_page(self):

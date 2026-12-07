@@ -239,7 +239,8 @@ class Panel:
         return text.splitlines()[0][:limit] if text else ""
 
     def _ask_gemini_browser_first(self, prompt, model=None, timeout_s=300):
-        """GeminiRoute=browser-first: the browser route (the web UI, with
+        """GeminiRoute=browser-first: the browser route (the web UI —
+        a requested picker selection applied and verified, otherwise
         the profile's selected model) serves first; on any route failure
         the same ask falls back to the API route. The fallback result
         carries 'browser_error', mirroring 'api_error' on the api-first
@@ -443,7 +444,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "The question or instruction"},
-                "model": {"type": "string", "description": "Optional Gemini model name (API route only)"},
+                "model": {"type": "string", "description": "Optional Gemini model: an API model name for the API route, or — for the browser route — a mode-picker selection: auto, hydrogen-low/medium/high, or neon-low/medium/high (applied and verified in the web UI before the ask; a selection that cannot be verified fails the browser ask instead of silently using the profile's leftover model)"},
                 "timeout_s": {"type": "integer", "default": 300},
             },
             "required": ["prompt"],

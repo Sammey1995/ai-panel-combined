@@ -34,7 +34,9 @@ explicit stop.
 Protocol: one JSON object per line, one JSON response per line:
 {"id": n, "op": ...} -> {"id": n, "ok": true, "result": ...}
 or {"id": n, "ok": false, "error": "..."}.
-Ops: open, signed_in, ask, page_url, page_text, page_click, page_fill,
+Ops: open, signed_in, ask, server_state (diagnostic probe; the
+session refuses it unless the send-path capture is installed in the
+worker process), page_url, page_text, page_click, page_fill,
 page_submit, page_wait, close (daemon mode: no-op), shutdown (daemon
 mode only).
 """
@@ -106,7 +108,22 @@ class _SessionHolder:
         if op == "signed_in":
             return bool(session.signed_in())
         if op == "ask":
-            return session.ask(req.get("prompt", ""), timeout_s=int(req.get("timeout_s", 300)))
+            # The model field carries a canonical picker selection
+            # key (or None) resolved by the engine — see
+            # gemini_web.MODEL_SELECTIONS. A worker older than the
+            # field simply never sends it, and req.get keeps the
+            # session's model=None (no selection) behavior.
+            return session.ask(req.get("prompt", ""), timeout_s=int(req.get("timeout_s", 300)),
+                               model=req.get("model"))
+        if op == "server_state":
+            # Diagnostic probe (Dec 7, 2026): the server-side half
+            # of the Gemini send-drop diagnosis — after a dropped
+            # send, read what the server actually holds for the
+            # conversation. The session method itself refuses
+            # unless the send-path capture is installed in THIS
+            # worker process, so a production daemon answers with
+            # that refusal rather than performing the probe.
+            return session.capture_server_state(req.get("needle", ""))
         if op == "page_url":
             return self.login_page().url()
         if op == "page_text":

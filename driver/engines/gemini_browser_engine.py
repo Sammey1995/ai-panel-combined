@@ -28,8 +28,10 @@ import time
 
 from ..credentials import CredentialsError, generate_totp_code, load_credentials
 from .common import looks_like_refusal, response
+from .gemini_web import resolve_model_selection
 from .google_login import NEEDS_CODE, NEEDS_MANUAL, OK as LOGIN_OK, GoogleLoginFlow
 from .perplexity_engine import browser_launch_died
+from .profile_guard import assert_dedicated_profile, resolve_dedicated_profile
 
 ENGINE = "gemini"
 
@@ -146,8 +148,8 @@ class _WorkerSession:
     def signed_in(self):
         return bool(self._call("signed_in", 180))
 
-    def ask(self, prompt, timeout_s=300):
-        return self._call("ask", timeout_s + 120, prompt=prompt, timeout_s=timeout_s)
+    def ask(self, prompt, timeout_s=300, model=None):
+        return self._call("ask", timeout_s + 120, prompt=prompt, timeout_s=timeout_s, model=model)
 
     def login_page(self):
         return _RemoteLoginPage(self)
@@ -333,8 +335,8 @@ class _DaemonSession:
     def signed_in(self):
         return bool(self._call("signed_in", 180))
 
-    def ask(self, prompt, timeout_s=300):
-        return self._call("ask", timeout_s + 120, retry=False, prompt=prompt, timeout_s=timeout_s)
+    def ask(self, prompt, timeout_s=300, model=None):
+        return self._call("ask", timeout_s + 120, retry=False, prompt=prompt, timeout_s=timeout_s, model=model)
 
     def login_page(self):
         return _RemoteLoginPage(self)
@@ -357,8 +359,13 @@ def create_session(browser_cfg, log):
     from .gemini_web import PlaywrightGeminiSession
 
     return PlaywrightGeminiSession(
-        profile_dir=os.path.expandvars(os.path.expanduser(
-            browser_cfg.get("profile_dir") or "~/.config/muse-ai-panel/gemini-profile")),
+        # Resolution goes through the dedicated-profile guard (Samuel's
+        # rule, Dec 6 2026): the configured seat profile is validated —
+        # a config naming the browser's default profile raises instead
+        # of launching into the owner's own browser state — and created
+        # if the panel has not made it yet.
+        profile_dir=resolve_dedicated_profile(
+            browser_cfg.get("profile_dir") or "~/.config/muse-ai-panel/gemini-profile"),
         headless=bool(browser_cfg.get("headless", False)),
         env=browser_cfg.get("env") or {},
         log=log,
@@ -471,7 +478,14 @@ class GeminiBrowserEngine:
         except Exception:
             return None
         profile = cfg.get("profile_dir") or f"{home}/.config/muse-ai-panel/gemini-profile"
-        profile = os.path.expandvars(os.path.expanduser(profile))
+        # Validate (do NOT create) here: on the su route the worker —
+        # running as the worker user — creates the dir itself at
+        # session open; the engine running as another user must not
+        # pre-create it with the wrong ownership. The assertion still
+        # fails closed on an empty value or the browser's default
+        # profile, so a bad config can never hand the worker a profile
+        # that would land in the owner's main browser profile.
+        profile = assert_dedicated_profile(profile)
         parts = [shutil.which("python3") or "/usr/bin/python3", _WORKER,
                  "--profile", profile]
         if cfg.get("headless"):
@@ -619,8 +633,53 @@ class GeminiBrowserEngine:
     # -- ask ---------------------------------------------------------------------
     def ask(self, prompt, model=None, timeout_s=300):
         started = time.time()
-        if model:
-            self.log("gemini-browser: a model was requested; the web route uses the account's current web model and ignores it")
+        # Model selection (Dec 6, 2026; the picker mechanics live in
+        # gemini_web — see MODEL_SELECTIONS there). An ask-level model
+        # wins; the browser config's own "model" setting is the
+        # default when the caller named none. What a value MEANS
+        # depends on its shape:
+        #   * one of the seven picker selections -> the session
+        #     applies and verifies it in the mode picker before the
+        #     prompt is sent, and a selection that cannot be applied
+        #     or verified fails the ask loudly (ModelSelectionError
+        #     out of the session, surfaced below like any ask error);
+        #   * a selection-shaped value that resolves to nothing
+        #     (a typo like "neon-hih") -> refused right here, for the
+        #     same reason: silently falling back to the profile's
+        #     leftover model is the failure this feature exists to
+        #     prevent;
+        #   * anything else is an API-route model name the panel
+        #     handed to both routes — the web route keeps its
+        #     historical behavior for those and ignores it (logged).
+        # The config default is held to a stricter standard than an
+        # ask-level value: in the browser section a model value can
+        # only mean a picker selection, so a default that resolves to
+        # nothing is a configuration error and is reported as one
+        # instead of quietly asking the wrong model on every ask.
+        selection = None
+        effective = model
+        from_config = False
+        if effective is None:
+            effective = self.browser_cfg.get("model")
+            from_config = effective is not None
+        if effective is not None:
+            try:
+                selection = resolve_model_selection(effective)
+            except ValueError as exc:
+                res = response(ENGINE, "error", error=f"gemini web model selection refused: {exc}", started=started)
+                res["route"] = self._route_label()
+                return res
+            if selection is None:
+                if from_config:
+                    res = response(ENGINE, "error", error=(
+                        f"the browser config's model {effective!r} is not a Gemini web model selection "
+                        "(one of: auto, hydrogen-low, hydrogen-medium, hydrogen-high, "
+                        "neon-low, neon-medium, neon-high) — fix or remove the browser "
+                        "'model' setting in config.json"), started=started)
+                    res["route"] = self._route_label()
+                    return res
+                self.log(f"gemini-browser: model {effective!r} is not a web picker selection; "
+                         "the web route ignores it (it belongs to the API route)")
         with self._lock:
             try:
                 session = self._get_session()
@@ -628,7 +687,7 @@ class GeminiBrowserEngine:
                     res = response(ENGINE, "needs_signin", error="no signed-in Gemini web session — run `panel.py login gemini` (supervised); sign-in is the owner's manual step", started=started)
                     res["route"] = self._route_label()
                     return res
-                answer = session.ask(prompt, timeout_s=timeout_s)
+                answer = session.ask(prompt, timeout_s=timeout_s, model=selection)
             except Exception as exc:
                 if self._unavailable_reason is not None:
                     return response(ENGINE, "unavailable", error=self._unavailable_reason, started=started)

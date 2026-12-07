@@ -600,6 +600,134 @@ class GoogleLoginFlowTests(unittest.TestCase):
         self.assertEqual(res.status, NEEDS_MANUAL)
 
 
+class DedicatedProfileGuardTests(unittest.TestCase):
+    """Samuel's dedicated-profile rule (Dec 6, 2026): a panel browser
+    must never run on the browser's main default profile. Resolution
+    order: a profile the panel previously made for the seat wins;
+    otherwise the panel creates one named "muse" in its own area; a
+    default-profile location — or no profile at all at the launch
+    seam — is refused outright, never fallen back to."""
+
+    def setUp(self):
+        import shutil
+
+        from driver.engines import profile_guard
+
+        self.guard = profile_guard
+        self.tmp = tempfile.mkdtemp(prefix="panel-profile-guard-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _default_chrome_dir(self):
+        # In the guard's default list on every platform, so the refusal
+        # tests mean the same thing on Linux and Windows installs.
+        return os.path.join(os.path.expanduser("~"), ".config", "google-chrome")
+
+    def test_resolve_uses_existing_configured_profile(self):
+        seat = os.path.join(self.tmp, "seat-profile")
+        os.makedirs(seat)
+        resolved = self.guard.resolve_dedicated_profile(seat)
+        self.assertEqual(resolved, os.path.abspath(seat))
+
+    def test_resolve_creates_configured_profile_when_missing(self):
+        seat = os.path.join(self.tmp, "seat-profile")
+        resolved = self.guard.resolve_dedicated_profile(seat)
+        self.assertEqual(resolved, os.path.abspath(seat))
+        self.assertTrue(os.path.isdir(seat))
+
+    def test_resolve_finds_existing_panel_profile(self):
+        root = os.path.join(self.tmp, "panel")
+        made = os.path.join(root, "muse")
+        os.makedirs(made)
+        resolved = self.guard.resolve_dedicated_profile(None, panel_root=root)
+        self.assertEqual(resolved, os.path.abspath(made))
+
+    def test_resolve_finds_existing_candidate_profile(self):
+        candidate = os.path.join(self.tmp, "chatgpt-profile")
+        os.makedirs(candidate)
+        root = os.path.join(self.tmp, "panel")
+        resolved = self.guard.resolve_dedicated_profile(
+            None, panel_root=root, existing_candidates=[candidate])
+        self.assertEqual(resolved, os.path.abspath(candidate))
+
+    def test_resolve_creates_muse_profile_when_none_found(self):
+        root = os.path.join(self.tmp, "panel")
+        resolved = self.guard.resolve_dedicated_profile(None, panel_root=root)
+        self.assertEqual(os.path.basename(resolved), "muse")
+        self.assertEqual(os.path.dirname(resolved), os.path.abspath(root))
+        self.assertTrue(os.path.isdir(resolved))
+
+    def test_resolve_refuses_default_profile(self):
+        with self.assertRaises(self.guard.ProfileGuardError):
+            self.guard.resolve_dedicated_profile(self._default_chrome_dir())
+
+    def test_assert_refuses_unset_profile(self):
+        for unset in (None, "", "   "):
+            with self.assertRaises(self.guard.ProfileGuardError):
+                self.guard.assert_dedicated_profile(unset)
+
+    def test_assert_refuses_default_profile_and_its_children(self):
+        with self.assertRaises(self.guard.ProfileGuardError):
+            self.guard.assert_dedicated_profile(self._default_chrome_dir())
+        with self.assertRaises(self.guard.ProfileGuardError):
+            self.guard.assert_dedicated_profile(
+                os.path.join(self._default_chrome_dir(), "Default"))
+
+    def test_session_refuses_default_profile(self):
+        import driver.engines.gemini_web as gw
+
+        with self.assertRaises(self.guard.ProfileGuardError):
+            gw.PlaywrightGeminiSession(
+                profile_dir=self._default_chrome_dir(), headless=True,
+                env={}, log=lambda msg: None)
+
+    def test_create_session_refuses_default_profile(self):
+        import driver.engines.gemini_browser_engine as gbe
+
+        with self.assertRaises(self.guard.ProfileGuardError):
+            gbe.create_session(
+                {"profile_dir": self._default_chrome_dir()}, lambda msg: None)
+
+    def test_vendored_chatgpt_resolver_never_returns_default(self):
+        # The vendored ChatGPT server installs standalone and cannot
+        # import the driver guard, so it carries a self-contained copy
+        # of the rule. Load just that function from the shipped source
+        # (ast, not import — the module needs Playwright, which the
+        # offline suite deliberately does not require) and exercise it
+        # against a throwaway HOME.
+        import ast
+        from pathlib import Path
+
+        source = os.path.join(
+            REPO, "engines", "chatgpt", "src", "chatgpt_automation_mcp",
+            "browser_controller.py")
+        with open(source, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        func = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == "_panel_user_data_dir")
+        namespace = {"Path": Path}
+        exec(compile(ast.Module(body=[func], type_ignores=[]),
+                     source, "exec"), namespace)
+        resolver = namespace["_panel_user_data_dir"]
+
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        env = {"HOME": home, "USERPROFILE": home}
+        with mock.patch.dict(os.environ, env):
+            created = resolver()
+        self.assertEqual(created.name, "muse")
+        self.assertTrue(created.is_dir())
+        self.assertFalse(self.guard.is_default_profile_dir(str(created)))
+
+        # A dedicated profile the panel made earlier (the long-standing
+        # macOS automation dir) is found and reused, not replaced.
+        earlier = (Path(home) / "Library" / "Application Support"
+                   / "Google" / "Chrome-Automation")
+        earlier.mkdir(parents=True)
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(resolver(), earlier)
+
+
 class GeminiBrowserEngineTests(unittest.TestCase):
     def test_create_session_defaults_profile_dir(self):
         # A partial browser config (no profile_dir — e.g. a device config
@@ -1050,12 +1178,104 @@ class _AskLoc:
         return ""
 
 
+class _PickerLoc:
+    """Locator stand-in for the mode picker (Dec 6, 2026 model
+    selection): the picker button, the mode menu's radios, the
+    Thinking level item, and the submenu's radios, all driven off
+    _AskPage.state["picker"]. A radio click records itself in
+    picker_clicks, applies (unless the matching *_stuck knob says the
+    click lands without taking), and closes the whole menu — the
+    real menu's behavior on any radio click."""
+
+    def __init__(self, page, kind, index=0):
+        self._page = page
+        self._kind = kind
+        self._index = index
+
+    @property
+    def first(self):
+        return _PickerLoc(self._page, self._kind, 0)
+
+    def nth(self, index):
+        return _PickerLoc(self._page, self._kind, index)
+
+    def click(self, timeout=None):
+        st = self._page.state
+        pk = st["picker"]
+        if self._kind == "button":
+            if st["picker_absent"]:
+                raise RuntimeError("picker button never rendered")
+            if st.get("picker_swallow_button_clicks", 0) > 0:
+                # A locator click that lands and is swallowed (the
+                # closing overlay's shield, a mid-re-render button):
+                # the mechanism reports success, nothing opens.
+                st["picker_swallow_button_clicks"] -= 1
+                return
+            pk["menu_open"] = not pk["menu_open"]
+            if not pk["menu_open"]:
+                pk["submenu_open"] = False
+            return
+        if self._kind == "thinking":
+            # The session's fallback path: a click opens the submenu.
+            pk["submenu_open"] = True
+            return
+        st["picker_clicks"].append((self._kind, self._index))
+        if self._kind == "model" and not st["picker_model_stuck"]:
+            pk["model"] = _AskPage._MODELS[self._index][0]
+        if self._kind == "level" and not st["picker_level_stuck"]:
+            pk["level"] = _AskPage._LEVELS[self._index][0]
+        pk["menu_open"] = False
+        pk["submenu_open"] = False
+
+    def hover(self, timeout=None):
+        if self._kind == "thinking":
+            self._page.state["picker"]["submenu_open"] = True
+
+    def get_attribute(self, name):
+        if self._kind == "button" and name == "aria-label":
+            return self._page._picker_state()["button"]
+        return None
+
+    def bounding_box(self, timeout=None):
+        if self._kind == "button" and not self._page.state["picker_absent"]:
+            return {"x": 10, "y": 10, "width": 80, "height": 24}
+        return None
+
+    def is_visible(self, timeout=None):
+        if self._kind == "button":
+            return not self._page.state["picker_absent"]
+        return False
+
+
+class _AskMouse:
+    """page.mouse stand-in: the session's last-resort point click on
+    the picker button lands on the button (the fake has no geometry
+    to miss with), so it toggles the menu like a real click there."""
+
+    def __init__(self, page):
+        self._page = page
+
+    def click(self, x, y):
+        st = self._page.state
+        if st["picker_absent"]:
+            return
+        pk = st["picker"]
+        pk["menu_open"] = not pk["menu_open"]
+        if not pk["menu_open"]:
+            pk["submenu_open"] = False
+
+
 class _AskKeyboard:
     def __init__(self, page):
         self._page = page
 
     def press(self, key):
         st = self._page.state
+        if key == "Escape":
+            # The session closes the picker menu with Escape.
+            st["picker"]["menu_open"] = False
+            st["picker"]["submenu_open"] = False
+            return
         if key == "Enter" and st["enter_sends"] and st["composer"]:
             self._page.do_send()
 
@@ -1089,7 +1309,31 @@ class _AskPage:
                       "user_turns": None,
                       "answer_text": "banana", "block_response": False,
                       "dialog_up": False, "dialog_on_send": False,
-                      "pending_response": None}
+                      "pending_response": None,
+                      # Rollback model for the Dec 7 2026 fast-fail
+                      # tests (see do_send): `rollbacks_left` = how
+                      # many of the next sends the app rolls back;
+                      # `sends` counts every do_send so a test can
+                      # prove exactly how many sends an ask made;
+                      # `pending_rollback` / `rollback_reads_left`
+                      # stage the draft restore so it lands on a
+                      # later composer read, as it did in the
+                      # client-state capture (~4 s after the click,
+                      # after send-confirm saw the emptied composer).
+                      "rollbacks_left": 0, "pending_rollback": None,
+                      "rollback_reads_left": 0, "sends": 0,
+                      # Mode-picker state for the Dec 6 2026 model
+                      # selection (see _PickerLoc / _picker_state):
+                      # `picker` is the picker's own checked/open
+                      # state; picker_absent removes the button;
+                      # the *_stuck knobs let radio clicks land
+                      # without changing the checked state, so the
+                      # session's verify step can be watched failing;
+                      # picker_clicks records every radio click.
+                      "picker": None, "picker_absent": False,
+                      "picker_model_stuck": False, "picker_level_stuck": False,
+                      "picker_swallow_button_clicks": 0,
+                      "picker_clicks": None}
         self.state.update(state)
         if self.state["responses"] is None:
             prior = self.state["prior_response"]
@@ -1098,7 +1342,53 @@ class _AskPage:
             # A seeded prior response implies its prompt posted
             # earlier; the turn list mirrors the response list.
             self.state["user_turns"] = ["earlier prompt"] if self.state["responses"] else []
+        picker = {"model": "neon", "level": "low", "menu_open": False, "submenu_open": False}
+        if self.state["picker"]:
+            picker.update(self.state["picker"])
+        self.state["picker"] = picker
+        if self.state["picker_clicks"] is None:
+            self.state["picker_clicks"] = []
         self.keyboard = _AskKeyboard(self)
+        self.mouse = _AskMouse(self)
+
+    # The picker's menus as the Dec 6 2026 live discovery recorded
+    # them: (key, menu label, menu sublabel) in menu order.
+    _MODELS = (("auto", "Auto", "Adapts to your needs"),
+               ("hydrogen", "Everyday help", "4 Hydrogen"),
+               ("neon", "Deeper analysis", "4 Neon"))
+    _LEVELS = (("low", "Low", "Fast and efficient"),
+               ("medium", "Medium", "Balanced depth"),
+               ("high", "High", "Extra thorough"))
+
+    def _picker_state(self):
+        """The _PICKER_STATE_JS read against the fake picker. Mirrors
+        the real DOM's shape (Dec 6 2026 discovery): with the menu
+        closed its DOM is gone, so the radio lists read empty; with
+        the menu open the hidden submenu's radios read too. The
+        button names the model by its short name (not the menu
+        label) and adds the level only when it is not Low."""
+        st = self.state
+        pk = st["picker"]
+        if st["picker_absent"]:
+            return {"button": None, "menuOpen": False, "submenuOpen": False,
+                    "model": None, "models": [], "level": None, "levels": []}
+        short = {"auto": "Auto", "hydrogen": "Hydrogen", "neon": "Neon"}[pk["model"]]
+        button = f"Open mode picker, currently {short}"
+        if pk["level"] != "low":
+            button += f" {pk['level'].capitalize()}"
+        if not pk["menu_open"]:
+            return {"button": button, "menuOpen": False, "submenuOpen": False,
+                    "model": None, "models": [], "level": None, "levels": []}
+        models = [{"label": lbl, "sublabel": sub, "checked": key == pk["model"]}
+                  for key, lbl, sub in self._MODELS]
+        levels = [{"label": lbl, "sublabel": sub, "checked": key == pk["level"]}
+                  for key, lbl, sub in self._LEVELS]
+        return {"button": button, "menuOpen": True,
+                "submenuOpen": pk["submenu_open"],
+                "model": next((m for m in models if m["checked"]), None),
+                "models": models,
+                "level": next((l for l in levels if l["checked"]), None),
+                "levels": levels}
 
     def do_send(self):
         """A send that took: the composer empties and the turn posts.
@@ -1119,6 +1409,26 @@ class _AskPage:
         st = self.state
         prompt_text = st["composer"]
         st["composer"] = ""
+        st["sends"] = st.get("sends", 0) + 1
+        if st.get("rollbacks_left", 0) > 0:
+            # The Dec 7 2026 client rollback, modeled on the
+            # client-state capture: the send appears to take — the
+            # composer clears, the user turn posts, generation
+            # starts — and only THEN does the app tear the session
+            # down and restore the draft. The teardown itself is
+            # staged through `pending_rollback` and lands on a
+            # later composer read (see evaluate's _COMPOSER_TEXT_JS
+            # branch), because in the capture the restore arrived
+            # ~4 s after the click: the engine's send-confirm had
+            # already seen the emptied composer, and the lifecycle
+            # record that shows the restored draft is the same one
+            # that shows generation cleared and the turn gone.
+            st["rollbacks_left"] -= 1
+            st["user_turns"].append(prompt_text)
+            st["generating"] = True
+            st["pending_rollback"] = prompt_text
+            st["rollback_reads_left"] = 2
+            return
         if st.get("clears_without_turn"):
             return
         st["user_turns"].append(prompt_text)
@@ -1127,6 +1437,15 @@ class _AskPage:
         if st.get("slow_answer"):
             st["pending_response"] = st["answer_text"]
             st["gen_checks_left"] = st.get("gen_checks", 3)
+            return
+        if st.get("answer_after_polls"):
+            # The Dec 6 2026 slow-delivery shape, clocked by the
+            # wait's own polls: the turn posts and generation runs,
+            # but the answer element renders only after the response
+            # wait has polled N times (the counter lives in the
+            # _RESPONSE_TEXT_JS read). Armed here, at the send, so
+            # the pre-send baseline reads never count against it.
+            st["_polls_left"] = st["answer_after_polls"]
             return
         if st.get("answer_on_reload") and not st.get("_reloaded"):
             return
@@ -1141,7 +1460,39 @@ class _AskPage:
     def evaluate(self, expression, arg=None):
         import driver.engines.gemini_web as gw
         st = self.state
+        if expression == gw._PICKER_STATE_JS:
+            return self._picker_state()
+        if expression == gw._PICKER_DOM_CLICK_JS:
+            # The DOM click path: a different mechanism from the
+            # locator click, so the swallow knob does not apply.
+            if st["picker_absent"]:
+                return False
+            pk = st["picker"]
+            pk["menu_open"] = not pk["menu_open"]
+            if not pk["menu_open"]:
+                pk["submenu_open"] = False
+            return True
         if expression == gw._COMPOSER_TEXT_JS:
+            if st.get("pending_rollback") is not None:
+                # The staged rollback lands (see do_send): each
+                # composer read counts it down, and the read that
+                # runs it out applies the whole teardown at once —
+                # draft restored verbatim, the phantom user turn
+                # removed, generation cleared — mirroring the
+                # capture, where all three facts changed in the
+                # same lifecycle record. The countdown is sized so
+                # the send-confirm's first read still sees the
+                # emptied composer (the send DID confirm in the
+                # capture) and the wait's first rollback poll is
+                # the read that sees the restored draft.
+                st["rollback_reads_left"] -= 1
+                if st["rollback_reads_left"] <= 0:
+                    restored = st["pending_rollback"]
+                    st["pending_rollback"] = None
+                    st["composer"] = restored
+                    if st["user_turns"] and st["user_turns"][-1] == restored:
+                        st["user_turns"].pop()
+                    st["generating"] = False
             return st["composer"]
         if expression == gw._DOM_SEND_JS:
             if st["dom_sends"] and st["composer"]:
@@ -1161,6 +1512,15 @@ class _AskPage:
             if st.get("_render_lag", 0) > 0:
                 st["_render_lag"] -= 1
                 return ""
+            if st.get("_polls_left") is not None:
+                # answer_after_polls countdown (see do_send): each
+                # response-text read is one wait poll; the poll that
+                # runs the counter out renders the pending answer.
+                st["_polls_left"] -= 1
+                if st["_polls_left"] <= 0:
+                    st["_polls_left"] = None
+                    st["responses"].append(st["answer_text"])
+                    st["responded"] = True
             if st.get("response_via_dom_only") and st["responses"]:
                 return st["responses"][-1]
             return ""
@@ -1187,6 +1547,15 @@ class _AskPage:
         return None
 
     def locator(self, selector):
+        import driver.engines.gemini_web as gw
+        if selector == gw._PICKER_BUTTON_SELECTOR:
+            return _PickerLoc(self, "button")
+        if selector == gw._MODE_ITEM_SELECTOR:
+            return _PickerLoc(self, "model")
+        if selector == gw._THINKING_ITEM_SELECTOR:
+            return _PickerLoc(self, "thinking")
+        if selector == gw._LEVEL_ITEM_SELECTOR:
+            return _PickerLoc(self, "level")
         return _AskLoc(self, selector)
 
     def goto(self, url, wait_until=None, timeout=None):
@@ -1477,7 +1846,404 @@ class GeminiAskReloadRoundStaleAnswerTests(unittest.TestCase):
         self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "6")
         self.assertEqual(page.state.get("reloads", 0), 0)
 
+    def test_round_one_wait_runs_past_the_old_200s_cap(self):
+        # The Dec 6 2026 shape that motivated the cap raise: the
+        # turn posts, generation runs, but the answer renders only
+        # after the response wait has polled ~120 times — on this
+        # clock ~240 s into the wait, past where the old 200 s cap
+        # (~100 polls) gave up and reloaded, inside the new 300 s
+        # cap. ask must collect the answer from round 1 itself:
+        # the new turn's own text, and no reload anywhere.
+        page = _AskPage(prior_response="4", answer_text="6",
+                        response_via_dom_only=True, answer_after_polls=120)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "6")
+        self.assertEqual(page.state.get("reloads", 0), 0)
 
+    def test_idle_turn_at_cap_still_reloads(self):
+        # The other half of the Dec 6 gate: a turn that verifiably
+        # started but shows NO generation activity at the cap must
+        # still take the reload path — the live-turn wait protects
+        # a visibly live stream, not a dead one. Here round 1's
+        # page instance never renders its turn's answer; the
+        # reloaded instance answers with the new turn's own text.
+        page = _AskPage(prior_response="4", answer_text="6",
+                        response_via_dom_only=True, answer_on_reload=True)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "6")
+        self.assertEqual(page.state.get("reloads", 0), 1)
+
+    def test_live_turn_that_never_finishes_returns_empty_not_stale(self):
+        # Stale-answer negative control for the Dec 6 gate:
+        # generation stays visibly active past every budget (the
+        # gen clock effectively never runs out), the pending
+        # answer never renders, and the ask must end with an
+        # honest "" — never the previous turn's "4", never the
+        # pending "6" — and never a reload over the live stream.
+        page = _AskPage(prior_response="4", answer_text="6",
+                        response_via_dom_only=True, slow_answer=True,
+                        gen_checks=100000)
+        session = self._session(page)
+        self._fast_clock()
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "")
+        self.assertEqual(page.state.get("reloads", 0), 0)
+
+
+class GeminiRollbackSignatureTests(unittest.TestCase):
+    """_rollback_signature_hit (Dec 7, 2026): the pure signature
+    test the fast-fail polls. Each signal alone is a healthy state;
+    only all three together may judge a rollback, and these cases
+    pin the boundaries — above all that a take (conversation path,
+    no draft restore) and a still-generating send can never hit."""
+
+    PROMPT = "What is 6 + 8? Reply with just the number."
+
+    def _hit(self, path, generating, composer):
+        import driver.engines.gemini_web as gw
+        return gw._rollback_signature_hit(path, generating, composer, self.PROMPT)
+
+    def test_full_signature_hits(self):
+        self.assertTrue(self._hit("/app", False, self.PROMPT))
+
+    def test_full_url_and_trailing_slash_forms_hit(self):
+        # The session hands the judge a pathname; the capture
+        # replay and any future caller may hand it a full URL —
+        # both forms must judge the same fact.
+        self.assertTrue(self._hit("https://gemini.google.com/app", False, self.PROMPT))
+        self.assertTrue(self._hit("/app/", False, self.PROMPT))
+
+    def test_conversation_path_never_hits(self):
+        # A take's resting state: inside a conversation, idle,
+        # composer empty. Even a composer that somehow held the
+        # prompt text there must not read as a rollback — the
+        # rollback is defined by the router's retreat to the bare
+        # landing.
+        self.assertFalse(self._hit("/app/db0ad313dd85a526", False, ""))
+        self.assertFalse(self._hit("/app/db0ad313dd85a526", False, self.PROMPT))
+
+    def test_generating_send_never_hits(self):
+        # The slow-take guard: bare landing (the router has not
+        # navigated yet) and even a restored-looking composer must
+        # not fire while generation is active.
+        self.assertFalse(self._hit("/app", True, self.PROMPT))
+
+    def test_no_draft_no_hit(self):
+        self.assertFalse(self._hit("/app", False, ""))
+        self.assertFalse(self._hit("/app", False, None))
+
+    def test_partial_draft_is_not_verbatim(self):
+        # A prefix of the prompt is not the restored draft: the
+        # app restores the whole unsent text, and judging on a
+        # prefix could fire on a composer a user (or an earlier
+        # partial fill) left behind.
+        self.assertFalse(self._hit("/app", False, "What is 6 + 8?"))
+
+    def test_whitespace_is_normalized(self):
+        # The DOM renders the restored draft's line break as a
+        # space; the words are the verbatim fact.
+        self.assertTrue(self._hit(
+            "/app", False, "What is 6 + 8?\nReply with just the number."))
+
+
+class GeminiRollbackFastFailTests(unittest.TestCase):
+    """The rollback fast-fail end to end (Dec 7, 2026), on the
+    _AskPage rollback model: (a) a proven rollback is re-sent
+    automatically and the ask answers; (b) an ordinary take makes
+    exactly one send and never trips the detector; (c) an app that
+    rolls back every send exhausts the per-ask re-send cap and the
+    ask surfaces as dropped ("") instead of looping."""
+
+    def _session(self, page, log=None):
+        import driver.engines.gemini_web as gw
+        session = gw.PlaywrightGeminiSession(
+            profile_dir="/tmp/ask-profile", headless=True, env={},
+            log=log if log is not None else (lambda msg: None))
+        session._ctx = object()  # pretend the browser is already open
+        session._page = page
+        return session
+
+    def _fast_clock(self):
+        import itertools
+        ticks = itertools.count(1000.0, 2.0)
+        time_patcher = mock.patch("time.time", side_effect=lambda: next(ticks))
+        sleep_patcher = mock.patch("time.sleep", side_effect=lambda s: None)
+        time_patcher.start()
+        sleep_patcher.start()
+        self.addCleanup(time_patcher.stop)
+        self.addCleanup(sleep_patcher.stop)
+
+    def test_rollback_detected_and_resent(self):
+        logs = []
+        page = _AskPage(rollbacks_left=1, click_sends=True)
+        session = self._session(page, log=logs.append)
+        self._fast_clock()
+        self.assertEqual(
+            session.ask("What is 6 + 8? Reply with just the number.", timeout_s=30),
+            "banana")
+        # Exactly two sends: the rolled-back original and the one
+        # automatic re-send — which is the send that answered.
+        self.assertEqual(page.state["sends"], 2)
+        self.assertEqual(session._rollback_resends_used, 1)
+        self.assertTrue(
+            any("rolled back by the app" in line and "re-sending" in line
+                for line in logs),
+            f"no rollback re-send logged: {logs}")
+
+    def test_take_never_triggers_a_resend(self):
+        logs = []
+        page = _AskPage(click_sends=True)
+        session = self._session(page, log=logs.append)
+        self._fast_clock()
+        self.assertEqual(
+            session.ask("What is 6 + 8? Reply with just the number.", timeout_s=30),
+            "banana")
+        self.assertEqual(page.state["sends"], 1)
+        self.assertEqual(session._rollback_resends_used, 0)
+        self.assertFalse(any("rolled back" in line for line in logs),
+                         f"a take was misjudged as a rollback: {logs}")
+
+    def test_repeated_rollbacks_stop_at_the_cap(self):
+        logs = []
+        page = _AskPage(rollbacks_left=99, click_sends=True)
+        session = self._session(page, log=logs.append)
+        self._fast_clock()
+        self.assertEqual(
+            session.ask("What is 6 + 8? Reply with just the number.", timeout_s=30),
+            "")
+        # Per-ask cap spent exactly: round 1 made its original send
+        # plus the 2 allowed re-sends; the reload round's send was
+        # rolled back too and got NO further re-send (the allowance
+        # is per ask, not per round), so the ask ends dropped after
+        # 4 sends total — never a loop.
+        self.assertEqual(session._rollback_resends_used, 2)
+        self.assertEqual(page.state["sends"], 4)
+        self.assertTrue(
+            any("re-send cap" in line and "spent" in line for line in logs),
+            f"cap exhaustion not logged: {logs}")
+
+
+class GeminiModelSelectionResolveTests(unittest.TestCase):
+    """resolve_model_selection (Dec 6, 2026): the seven picker
+    selections resolve from any reasonable spelling; API-route model
+    names resolve to None (not this route's business); a value that
+    names a picker family without naming a real selection raises, so
+    a typo can never silently become the profile's leftover model."""
+
+    def test_all_seven_selections_resolve(self):
+        import driver.engines.gemini_web as gw
+        for key in ("auto", "hydrogen-low", "hydrogen-medium", "hydrogen-high",
+                    "neon-low", "neon-medium", "neon-high"):
+            self.assertEqual(gw.resolve_model_selection(key), key)
+
+    def test_spellings_normalize(self):
+        import driver.engines.gemini_web as gw
+        self.assertEqual(gw.resolve_model_selection("Neon Medium"), "neon-medium")
+        self.assertEqual(gw.resolve_model_selection("NEON_HIGH"), "neon-high")
+        self.assertEqual(gw.resolve_model_selection("  hydrogen_low "), "hydrogen-low")
+        self.assertEqual(gw.resolve_model_selection("Auto"), "auto")
+
+    def test_api_model_names_are_not_selections(self):
+        import driver.engines.gemini_web as gw
+        self.assertIsNone(gw.resolve_model_selection("gemini-2.5-flash"))
+        self.assertIsNone(gw.resolve_model_selection("models/gemini-2.5-pro"))
+        self.assertIsNone(gw.resolve_model_selection(""))
+        self.assertIsNone(gw.resolve_model_selection(None))
+
+    def test_selection_shaped_typos_raise(self):
+        import driver.engines.gemini_web as gw
+        for bad in ("neon-hih", "hydrogen", "neon", "auto-high", "neon-medium-large"):
+            with self.assertRaises(ValueError, msg=bad):
+                gw.resolve_model_selection(bad)
+
+
+class GeminiModelSelectionSessionTests(unittest.TestCase):
+    """The session's picker driving (Dec 6, 2026): a requested
+    selection is applied and verified by read-back BEFORE the prompt
+    is sent; a selection that cannot be verified fails the ask
+    loudly and sends nothing; no selection means the picker is never
+    touched at all."""
+
+    def _session(self, page):
+        import driver.engines.gemini_web as gw
+        session = gw.PlaywrightGeminiSession(
+            profile_dir="/tmp/ask-profile", headless=True, env={}, log=lambda msg: None)
+        session._ctx = object()  # pretend the browser is already open
+        session._page = page
+        return session
+
+    def test_no_model_never_touches_the_picker(self):
+        page = _AskPage(click_sends=True)
+        session = self._session(page)
+        self.assertEqual(session.ask("Reply with exactly one word: banana", timeout_s=30), "banana")
+        self.assertEqual(page.state["picker_clicks"], [])
+        self.assertFalse(page.state["picker"]["menu_open"])
+
+    def test_applies_a_level_only_change(self):
+        page = _AskPage(click_sends=True)  # starts neon / low
+        session = self._session(page)
+        answer = session.ask("Reply with exactly one word: banana", timeout_s=30, model="neon-medium")
+        self.assertEqual(answer, "banana")
+        self.assertEqual(page.state["picker"]["model"], "neon")
+        self.assertEqual(page.state["picker"]["level"], "medium")
+        # Only the Medium radio was clicked — the model already matched.
+        self.assertEqual(page.state["picker_clicks"], [("level", 1)])
+
+    def test_switches_model_and_level(self):
+        page = _AskPage(click_sends=True)  # starts neon / low
+        session = self._session(page)
+        answer = session.ask("Reply with exactly one word: banana", timeout_s=30, model="hydrogen-high")
+        self.assertEqual(answer, "banana")
+        self.assertEqual(page.state["picker"]["model"], "hydrogen")
+        self.assertEqual(page.state["picker"]["level"], "high")
+        self.assertEqual(page.state["picker_clicks"], [("model", 1), ("level", 2)])
+
+    def test_auto_selection_needs_no_level(self):
+        page = _AskPage(click_sends=True, picker={"model": "neon", "level": "medium"})
+        session = self._session(page)
+        answer = session.ask("Reply with exactly one word: banana", timeout_s=30, model="auto")
+        self.assertEqual(answer, "banana")
+        self.assertEqual(page.state["picker"]["model"], "auto")
+        self.assertEqual(page.state["picker_clicks"], [("model", 0)])
+
+    def test_already_selected_clicks_no_radio(self):
+        page = _AskPage(click_sends=True, picker={"model": "neon", "level": "medium"})
+        session = self._session(page)
+        answer = session.ask("Reply with exactly one word: banana", timeout_s=30, model="neon-medium")
+        self.assertEqual(answer, "banana")
+        self.assertEqual(page.state["picker_clicks"], [])
+
+    def test_unverifiable_selection_fails_loudly_and_sends_nothing(self):
+        import driver.engines.gemini_web as gw
+        page = _AskPage(click_sends=True, picker_level_stuck=True)
+        session = self._session(page)
+        with self.assertRaises(gw.ModelSelectionError):
+            session.ask("Reply with exactly one word: banana", timeout_s=30, model="neon-high")
+        # The failure happened before any send: no turn ever posted.
+        self.assertEqual(page.state["user_turns"], [])
+        self.assertEqual(page.state["composer"], "")
+
+    def test_stuck_model_fails_loudly(self):
+        import driver.engines.gemini_web as gw
+        page = _AskPage(click_sends=True, picker_model_stuck=True)
+        session = self._session(page)
+        with self.assertRaises(gw.ModelSelectionError):
+            session.ask("Reply with exactly one word: banana", timeout_s=30, model="hydrogen-low")
+        self.assertEqual(page.state["user_turns"], [])
+
+    def test_swallowed_button_click_escalates_to_dom_click(self):
+        # The first locator click on the picker button is swallowed
+        # (the live Dec 6 2026 menu-open failure): the open must
+        # escalate to the DOM-click mechanism and the apply must
+        # still land. The wait deadlines run on a fake clock so the
+        # swallowed attempt's poll does not burn real seconds.
+        import driver.engines.gemini_web as gw
+        page = _AskPage(click_sends=True, picker_swallow_button_clicks=1)
+        session = self._session(page)
+        ticks = [1000.0]
+
+        def fake_time():
+            ticks[0] += 2.0
+            return ticks[0]
+
+        with mock.patch.object(gw.time, "time", fake_time):
+            session._apply_model_selection("neon-medium")
+        self.assertEqual(page.state["picker"]["level"], "medium")
+
+    def test_missing_picker_fails_loudly(self):
+        import driver.engines.gemini_web as gw
+        page = _AskPage(click_sends=True, picker_absent=True)
+        session = self._session(page)
+        with self.assertRaises(gw.ModelSelectionError):
+            session.ask("Reply with exactly one word: banana", timeout_s=30, model="neon-low")
+        self.assertEqual(page.state["user_turns"], [])
+
+    def test_session_rejects_a_non_selection_model(self):
+        # The engine resolves caller text; a raw API model name
+        # reaching the session is a programming error and must not
+        # be quietly ignored at this layer.
+        import driver.engines.gemini_web as gw
+        page = _AskPage(click_sends=True)
+        session = self._session(page)
+        with self.assertRaises(gw.ModelSelectionError):
+            session.ask("hi", timeout_s=30, model="gemini-2.5-flash")
+
+
+class GeminiEngineModelSelectionTests(unittest.TestCase):
+    """The browser engine's half of the contract (Dec 6, 2026): an
+    ask-level selection is canonicalized and handed to the session;
+    an API model name is ignored by this route as it always was; a
+    selection-shaped typo fails before any session work; the browser
+    config's own model setting is the default, held to the strict
+    standard (a bad default is a configuration error)."""
+
+    def setUp(self):
+        import driver.engines.gemini_browser_engine as gbe
+        from fake_gemini_web import FakeGeminiSession
+        self.gbe = gbe
+        self.session = FakeGeminiSession()
+        self._orig_factory = gbe.create_session
+        gbe.create_session = lambda cfg, log: self.session
+        self._env = mock.patch.dict(os.environ, {"PANEL_CREDENTIALS": EMPTY_CONF})
+        self._env.start()
+
+    def tearDown(self):
+        self.gbe.create_session = self._orig_factory
+        self._env.stop()
+
+    def _engine(self, browser_model="__unset__"):
+        cfg = fake_config()["gemini"]
+        if browser_model != "__unset__":
+            cfg["browser"]["model"] = browser_model
+        return self.gbe.GeminiBrowserEngine(cfg, lambda msg: None)
+
+    def test_ask_selection_is_canonicalized_for_the_session(self):
+        res = self._engine().ask("hi", model="Neon Medium")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(self.session.asked_models, ["neon-medium"])
+
+    def test_ask_without_model_passes_none(self):
+        res = self._engine().ask("hi")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(self.session.asked_models, [None])
+
+    def test_api_model_name_is_ignored_by_the_web_route(self):
+        res = self._engine().ask("hi", model="gemini-2.5-flash")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(self.session.asked_models, [None])
+
+    def test_selection_typo_fails_before_any_session_work(self):
+        res = self._engine().ask("hi", model="neon-hih")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("neon-hih", res["error"])
+        self.assertEqual(self.session.asked, [])
+
+    def test_config_default_model_applies(self):
+        res = self._engine(browser_model="hydrogen-low").ask("hi")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(self.session.asked_models, ["hydrogen-low"])
+
+    def test_ask_model_overrides_the_config_default(self):
+        res = self._engine(browser_model="hydrogen-low").ask("hi", model="neon-high")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(self.session.asked_models, ["neon-high"])
+
+    def test_bad_config_default_is_a_configuration_error(self):
+        res = self._engine(browser_model="banana").ask("hi")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("config", res["error"])
+        self.assertEqual(self.session.asked, [])
+
+
+# The skipIf below belongs to THIS class: it exercises Unix X11
+# socket handling (socket.AF_UNIX), which Windows Python does not
+# provide. Placement matters — the decorator applies to whatever
+# class follows it; on Dec 6, 2026 the model-selection test classes
+# were inserted between this decorator and this class, which both
+# skipped the (platform-independent) resolve tests on Windows and
+# un-skipped these display tests there (3 AF_UNIX errors on the PC
+# install). Keep the decorator directly above this class.
 @unittest.skipIf(os.name == "nt", "X11 display handling is POSIX-only")
 class GeminiEnsureDisplayTests(unittest.TestCase):
     """_ensure_display's stale-socket handling (Dec 2, 2026): a dead
@@ -1708,6 +2474,29 @@ class GeminiWorkerHolderTests(unittest.TestCase):
         holder.login_page()
         holder.login_page()
         self.assertEqual(stub.calls, 2)
+
+    def test_ask_forwards_the_model_selection(self):
+        # The worker protocol's half of the Dec 6 2026 model
+        # selection: the engine's canonical key must reach the
+        # worker's session untouched, and an ask without the field
+        # (an older engine) arrives as model=None.
+        import driver.engines.gemini_web_worker as gww
+
+        class _AskStub:
+            def __init__(self):
+                self.kwargs = None
+
+            def ask(self, prompt, timeout_s=300, model=None):
+                self.kwargs = {"prompt": prompt, "timeout_s": timeout_s, "model": model}
+                return "stub answer"
+
+        stub = _AskStub()
+        holder = gww._SessionHolder(stub)
+        out = holder.dispatch({"op": "ask", "prompt": "hi", "timeout_s": 42, "model": "neon-low"})
+        self.assertEqual(out, "stub answer")
+        self.assertEqual(stub.kwargs, {"prompt": "hi", "timeout_s": 42, "model": "neon-low"})
+        holder.dispatch({"op": "ask", "prompt": "hi"})
+        self.assertIsNone(stub.kwargs["model"])
 
 
 @unittest.skipIf(os.name == "nt", "the worker daemon serves a Unix socket (POSIX-only route)")
@@ -2150,7 +2939,7 @@ class GeminiRouteModeTests(unittest.TestCase):
         from fake_gemini_web import FakeGeminiSession
 
         class ExplodingSession(FakeGeminiSession):
-            def ask(self, prompt, timeout_s=300):
+            def ask(self, prompt, timeout_s=300, model=None):
                 raise RuntimeError("kaboom first line\nSECOND LINE SHOULD NOT LEAK\nthird line")
 
         panel = self._panel("GeminiRoute='both'\n", session=ExplodingSession())
@@ -2326,6 +3115,599 @@ class GeminiApiKeyTests(unittest.TestCase):
         st = panel.panel_status()
         self.assertEqual(st["gemini"]["state"], "ready")
         self.assertEqual(st["gemini"]["route"], "api")
+
+
+class _FakeCaptureRequest:
+    """The slice of a Playwright request the send-path capture reads."""
+
+    def __init__(self, method="POST", post_data=None):
+        self.method = method
+        self.post_data = post_data
+
+
+class _FakeCaptureResponse:
+    """The slice of a Playwright response the send-path capture reads:
+    url/status/request metadata at event time, body at drain time."""
+
+    def __init__(self, url, body="", status=200, post_data=None, body_error=None):
+        self.url = url
+        self.status = status
+        self.request = _FakeCaptureRequest(post_data=post_data)
+        self._body = body
+        self._body_error = body_error
+
+    def text(self):
+        if self._body_error is not None:
+            raise self._body_error
+        return self._body
+
+
+class _FakeConsoleMessage:
+    """The slice of a Playwright console message the channel layer
+    reads: type, text, and an optional source location."""
+
+    def __init__(self, type_, text, location=None):
+        self.type = type_
+        self.text = text
+        self.location = location or {}
+
+
+class _FakePageError:
+    """The slice of a Playwright pageerror Error the channel layer
+    reads: a stack when the build provides one."""
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.message = stack
+
+
+class _FakeFrame:
+    """The slice of a Playwright frame the nav hook reads: its URL."""
+
+    def __init__(self, url):
+        self.url = url
+
+
+class _FakeCdpSession:
+    """The slice of a Playwright CDP session the channel-body drain
+    uses: send() answering Network.getResponseBody with a fixed body."""
+
+    def __init__(self, body=""):
+        self._body = body
+        self.sent = []
+
+    def send(self, method, params=None):
+        self.sent.append((method, params))
+        return {"body": self._body, "base64Encoded": False}
+
+
+class SendCaptureTests(unittest.TestCase):
+    """The diagnostic send-path capture (Dec 6, 2026): opt-in via
+    MUSE_PANEL_SEND_CAPTURE, inert when unset, bodies only for
+    submission-class calls, credentials never recorded (post data as
+    length + hash, URL queries reduced to rpcids, token-shaped runs
+    scrubbed from bodies). These tests pin those guarantees offline
+    with fake response objects — no browser, no network."""
+
+    def setUp(self):
+        import shutil
+
+        import driver.engines.gemini_web as gw
+
+        self.gw = gw
+        self.tmp = tempfile.mkdtemp(prefix="panel-send-capture-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.capture_path = os.path.join(self.tmp, "capture.jsonl")
+        self._saved_env = os.environ.get("MUSE_PANEL_SEND_CAPTURE")
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        if self._saved_env is None:
+            os.environ.pop("MUSE_PANEL_SEND_CAPTURE", None)
+        else:
+            os.environ["MUSE_PANEL_SEND_CAPTURE"] = self._saved_env
+
+    def _session(self):
+        session = self.gw.PlaywrightGeminiSession(
+            profile_dir="/tmp/probe-profile", headless=True, env={}, log=lambda msg: None)
+        return session
+
+    def _records(self):
+        import json
+
+        with open(self.capture_path, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
+    def test_env_gate_unset_means_no_capture_path(self):
+        os.environ.pop("MUSE_PANEL_SEND_CAPTURE", None)
+        self.assertIsNone(self.gw._send_capture_path())
+
+    def test_env_gate_set_returns_path(self):
+        os.environ["MUSE_PANEL_SEND_CAPTURE"] = self.capture_path
+        self.assertEqual(self.gw._send_capture_path(), self.capture_path)
+
+    def test_hooks_inert_when_capture_not_installed(self):
+        # A session that never installed the capture (the normal
+        # case) must swallow every hook silently and write nothing.
+        session = self._session()
+        session._capture_event("ask_start", timeout_s=300)
+        session._on_send_capture_response(_FakeCaptureResponse(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=PCck7e",
+            body="payload"))
+        session._drain_send_capture("test")
+        self.assertFalse(os.path.exists(self.capture_path))
+
+    def test_submission_url_classification(self):
+        self.assertTrue(self.gw._capture_is_submission(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=X"))
+        self.assertTrue(self.gw._capture_is_submission(
+            "https://gemini.google.com/_/BardChatUi/data/StreamGenerate"))
+        self.assertFalse(self.gw._capture_is_submission(
+            "https://gemini.google.com/app"))
+        self.assertFalse(self.gw._capture_is_submission(
+            "https://www.google.com/images/branding/googlelogo/1x/googlelogo_color_272x92dp.png"))
+
+    def test_url_summary_keeps_only_rpcids(self):
+        path, rpcids = self.gw._capture_url_summary(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute"
+            "?rpcids=PCck7e&f.sid=1234567890&bl=boq_secret_build&hl=en")
+        self.assertEqual(path, "/_/BardChatUi/data/batchexecute")
+        self.assertEqual(rpcids, "PCck7e")
+
+    def test_redaction_scrubs_tokens_but_keeps_error_text(self):
+        body = ('{"SNlM0e":"secret-token-value-here"} '
+                'error: BardErrorInfo [1234] something readable went wrong '
+                + "A" * 64)
+        scrubbed, n = self.gw._redact_capture_body(body)
+        self.assertNotIn("secret-token-value-here", scrubbed)
+        self.assertNotIn("A" * 64, scrubbed)
+        self.assertIn("BardErrorInfo", scrubbed)
+        self.assertIn("something readable went wrong", scrubbed)
+        self.assertEqual(n, 2)
+
+    def test_metadata_written_immediately_body_deferred_to_drain(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._capture_round = 1
+        # A non-submission response: metadata lands at once, no body.
+        session._on_send_capture_response(_FakeCaptureResponse(
+            "https://gemini.google.com/app", body="not recorded"))
+        # A submission response: stashed, nothing written until drain.
+        session._on_send_capture_response(_FakeCaptureResponse(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=PCck7e&f.sid=999",
+            body=")]}'\n123\n[[\"wrb.fr\",\"PCck7e\"]]",
+            post_data="f.req=the-prompt-payload"))
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["path"], "/app")
+        self.assertNotIn("body", records[0])
+        session._drain_send_capture("turn_verdict")
+        records = self._records()
+        bodies = [r for r in records if r.get("rpcids") == "PCck7e"]
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("wrb.fr", bodies[0]["body"])
+        # The post payload itself is never recorded — only its
+        # length and hash, enough to compare two sends' payloads.
+        self.assertNotIn("the-prompt-payload", bodies[0].get("body", ""))
+        self.assertEqual(bodies[0]["post_len"], len("f.req=the-prompt-payload"))
+        self.assertIn("post_sha256", bodies[0])
+        drains = [r for r in records if r.get("event") == "capture_drain"]
+        self.assertEqual(len(drains), 1)
+        self.assertEqual(drains[0]["drained"], 1)
+
+    def test_unreadable_body_recorded_as_error_not_raised(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._on_send_capture_response(_FakeCaptureResponse(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=PCck7e",
+            body_error=RuntimeError("body gone after navigation")))
+        session._drain_send_capture("pre_reload")
+        records = self._records()
+        self.assertEqual(len(records), 2)  # body record + drain event
+        self.assertIn("body gone", records[0]["body_error"])
+        self.assertNotIn("body", records[0])
+
+    # -- second layer (Dec 7, 2026): channel, console, identity -------------
+
+    def test_channel_url_classification(self):
+        self.assertTrue(self.gw._capture_is_channel(
+            "https://gemini.google.com/punctual/multi-watch/channel?SID=x"))
+        self.assertFalse(self.gw._capture_is_channel(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=X"))
+        self.assertFalse(self.gw._capture_is_channel(
+            "https://gemini.google.com/app"))
+
+    def test_conv_id_extraction(self):
+        self.assertEqual(
+            self.gw._capture_conv_id("https://gemini.google.com/app/c_6ffd34ccf33eb8f3"),
+            "c_6ffd34ccf33eb8f3")
+        self.assertEqual(
+            self.gw._capture_conv_id('f.req=[["c_0123abcdef4567",1]]'),
+            "c_0123abcdef4567")
+        self.assertIsNone(self.gw._capture_conv_id("https://gemini.google.com/app"))
+        self.assertIsNone(self.gw._capture_conv_id(""))
+        self.assertIsNone(self.gw._capture_conv_id(None))
+
+    def test_new_hooks_inert_when_capture_not_installed(self):
+        # Every second-layer hook on a session that never installed
+        # the capture must be a silent no-op (the production case).
+        session = self._session()
+        session._on_capture_console(_FakeConsoleMessage("log", "hello"))
+        session._on_capture_pageerror(_FakePageError("boom"))
+        session._on_cdp_request({"requestId": "1", "request": {
+            "url": "https://gemini.google.com/punctual/multi-watch/channel"}})
+        session._on_cdp_data_received({"requestId": "1", "dataLength": 10,
+                                       "encodedDataLength": 10, "timestamp": 1.0})
+        session._on_cdp_loading_finished({"requestId": "1"})
+        session._drain_channel_bodies()
+        self.assertFalse(os.path.exists(self.capture_path))
+
+    def test_console_and_pageerror_records_are_scrubbed(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._on_capture_console(_FakeConsoleMessage(
+            "error", "fetch failed for token " + "B" * 64))
+        session._on_capture_pageerror(_FakePageError(
+            "TypeError: cannot read properties of undefined"))
+        records = self._records()
+        self.assertEqual([r["kind"] for r in records], ["console", "pageerror"])
+        self.assertNotIn("B" * 64, records[0]["text"])
+        self.assertIn("fetch failed", records[0]["text"])
+        self.assertIn("TypeError", records[1]["text"])
+
+    def test_nav_record_only_for_main_frame(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+
+        class _Page:
+            main_frame = None
+
+        page = _Page()
+        main = _FakeFrame("https://gemini.google.com/app/c_0123abcdef4567")
+        sub = _FakeFrame("https://gemini.google.com/iframe")
+        page.main_frame = main
+        session._page = page
+        session._on_capture_nav(sub)
+        self.assertFalse(os.path.exists(self.capture_path))
+        session._on_capture_nav(main)
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["kind"], "nav")
+        self.assertEqual(records[0]["conv_id"], "c_0123abcdef4567")
+
+    def test_cdp_chunk_flow_filters_to_tracked_requests(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._on_cdp_request({"requestId": "chan", "request": {
+            "url": "https://gemini.google.com/punctual/multi-watch/channel?SID=secret"}})
+        session._on_cdp_request({"requestId": "img", "request": {
+            "url": "https://gemini.google.com/logo.png"}})
+        session._on_cdp_data_received({"requestId": "img", "dataLength": 99,
+                                       "encodedDataLength": 99, "timestamp": 2.0})
+        session._on_cdp_data_received({"requestId": "chan", "dataLength": 512,
+                                       "encodedDataLength": 500, "timestamp": 3.0})
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["kind"], "channel_data")
+        self.assertEqual(records[0]["data_len"], 512)
+        self.assertNotIn("secret", str(records[0]))
+
+    def test_channel_body_fetched_at_drain_not_in_handler(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._capture_cdp = _FakeCdpSession(
+            body='[["turn","14"]] token=' + "C" * 64)
+        session._on_cdp_request({"requestId": "chan", "request": {
+            "url": "https://gemini.google.com/punctual/multi-watch/channel"}})
+        session._on_cdp_loading_finished({"requestId": "chan"})
+        # The handler alone must not have written the body yet —
+        # the fetch is deferred to the drain (see _drain_channel_bodies).
+        self.assertFalse(os.path.exists(self.capture_path))
+        written = session._drain_channel_bodies()
+        self.assertEqual(written, 1)
+        records = self._records()
+        self.assertEqual(records[0]["kind"], "channel_body")
+        self.assertIn("turn", records[0]["body"])
+        self.assertNotIn("C" * 64, records[0]["body"])
+
+    def test_ws_frame_record_is_scrubbed(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._on_cdp_ws_frame("received", {"response": {
+            "opcode": 1, "payloadData": "frame text " + "D" * 64}})
+        records = self._records()
+        self.assertEqual(records[0]["kind"], "ws_frame")
+        self.assertEqual(records[0]["direction"], "received")
+        self.assertNotIn("D" * 64, records[0]["payload"])
+        self.assertIn("frame text", records[0]["payload"])
+
+    def test_post_conv_recorded_but_payload_still_not(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._on_send_capture_response(_FakeCaptureResponse(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=hNvQHb",
+            body="[]",
+            post_data='f.req=[["c_0123abcdef4567","the prompt itself"]]'))
+        session._drain_send_capture("turn_verdict")
+        records = self._records()
+        bodies = [r for r in records if r.get("rpcids") == "hNvQHb"]
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(bodies[0]["post_conv"], "c_0123abcdef4567")
+        self.assertNotIn("the prompt itself", str(bodies[0].get("body", "")))
+        self.assertNotIn("post_data", bodies[0])
+
+    # -- third layer (Dec 7, 2026): the jserror exception + server probe ----
+
+    _JSERROR_URL = "https://gemini.google.com/_/BardChatUi/jserror?bl=boq_build&hl=en"
+
+    def test_jserror_classification_is_exact(self):
+        # Only the beacon endpoint itself qualifies — matched on
+        # the path, so a query mention cannot smuggle another
+        # endpoint in, and the beacon cannot hide behind one.
+        self.assertTrue(self.gw._capture_is_jserror(self._JSERROR_URL))
+        self.assertTrue(self.gw._capture_is_jserror(
+            "https://gemini.google.com/_/BardChatUi/jserror"))
+        self.assertFalse(self.gw._capture_is_jserror(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=jserror"))
+        self.assertFalse(self.gw._capture_is_jserror(
+            "https://gemini.google.com/app?next=jserror"))
+        self.assertFalse(self.gw._capture_is_jserror(
+            "https://gemini.google.com/_/BardChatUi/data/StreamGenerate"))
+
+    def test_jserror_body_recorded_inside_send_window(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._capture_send_window = True
+        session._on_send_capture_response(_FakeCaptureResponse(
+            self._JSERROR_URL, status=204,
+            post_data="Error: frobnicate state lost\nat send (app.js:1) token=" + "E" * 64))
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        # The confession is on the record — scrubbed, marked as
+        # the exception, with the payload's length + hash kept.
+        self.assertEqual(rec["post_body_exception"], "jserror_send_window")
+        self.assertIn("frobnicate state lost", rec["post_body"])
+        self.assertNotIn("E" * 64, rec["post_body"])
+        self.assertIn("post_len", rec)
+        self.assertIn("post_sha256", rec)
+
+    def test_jserror_body_not_recorded_outside_send_window(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        # Window closed (page load / sign-in / between asks): the
+        # beacon is an ordinary post — metadata only.
+        session._capture_send_window = False
+        session._on_send_capture_response(_FakeCaptureResponse(
+            self._JSERROR_URL, status=204,
+            post_data="Error: load-time complaint"))
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        self.assertNotIn("post_body", records[0])
+        self.assertIn("post_len", records[0])
+
+    def test_other_post_bodies_never_recorded_even_in_window(self):
+        # The exception is the beacon ONLY: a submission post in
+        # the same window still records length + hash, never data.
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._capture_send_window = True
+        session._on_send_capture_response(_FakeCaptureResponse(
+            "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=PCck7e",
+            body="[]", post_data="f.req=the-whole-prompt-payload"))
+        session._drain_send_capture("turn_verdict")
+        records = self._records()
+        bodies = [r for r in records if r.get("rpcids") == "PCck7e"]
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn("post_body", bodies[0])
+        self.assertNotIn("the-whole-prompt-payload", str(bodies[0]))
+
+    def test_ask_return_drain_closes_send_window(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._capture_send_window = True
+        session._drain_send_capture("turn_verdict")
+        self.assertTrue(session._capture_send_window)
+        session._drain_send_capture("ask_return")
+        self.assertFalse(session._capture_send_window)
+
+    def test_server_state_probe_refused_without_capture(self):
+        # A production session (capture never installed) must
+        # refuse the probe outright — and refuse it as a value,
+        # never by raising into the worker's dispatch.
+        session = self._session()
+        result = session.capture_server_state("6 + 8")
+        self.assertIn("error", result)
+        self.assertFalse(os.path.exists(self.capture_path))
+
+    def test_server_needle_verdict(self):
+        thread = {"user_turns": ["What is 2 + 2?", "What is 6 + 8?"],
+                  "responses": ["4"]}
+        verdict = self.gw._server_needle_verdict(thread, "6 + 8")
+        self.assertTrue(verdict["found"])
+        self.assertEqual(verdict["turn_index"], 1)
+        # Index 1 has no paired response: the turn exists, its
+        # answer does not — the probe must say exactly that.
+        self.assertIsNone(verdict["answer"])
+        verdict = self.gw._server_needle_verdict(thread, "2 + 2")
+        self.assertTrue(verdict["found"])
+        self.assertEqual(verdict["answer"], "4")
+        verdict = self.gw._server_needle_verdict(thread, "9 + 9")
+        self.assertFalse(verdict["found"])
+        self.assertEqual(verdict["user_turns"], 2)
+
+    # -- fourth layer (Dec 7, 2026): client-state capture ------------------
+
+    def _client_session(self):
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._capture_round = 2
+        return session
+
+    def test_client_state_nav_record_scrubbed_and_timed(self):
+        # The centerpiece record: a pushState call's target and
+        # call stack. The URL is reduced to path + conversation id
+        # (its query — session material — never lands), the stack
+        # is scrubbed like a body, and since_click_s is computed
+        # from the PAGE's wall timestamp against the wall-clock
+        # click mark.
+        session = self._client_session()
+        session._capture_click_wall = 1000.0
+        session._on_client_state_push({}, {
+            "cs": "nav", "method": "pushState",
+            "url": "https://gemini.google.com/app/c_0123abcdef4567?f.sid=zzz",
+            "stack": "Error\n    at navigate (app.js:1) token " + "F" * 64,
+            "page_ts": 1002.5})
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["kind"], "client_state")
+        self.assertEqual(rec["cs_type"], "nav")
+        self.assertEqual(rec["method"], "pushState")
+        self.assertEqual(rec["page_path"], "/app/c_0123abcdef4567")
+        self.assertEqual(rec["conv_id"], "c_0123abcdef4567")
+        self.assertEqual(rec["since_click_s"], 2.5)
+        self.assertEqual(rec["ts_wall"], 1002.5)
+        self.assertNotIn("F" * 64, rec["stack"])
+        self.assertNotIn("f.sid", str(rec))
+        self.assertIn("navigate", rec["stack"])
+
+    def test_client_state_error_record(self):
+        # A swallowed rejection's confession: kind, message, and
+        # stack all land, scrubbed; a non-string field degrades to
+        # empty rather than breaking the record.
+        session = self._client_session()
+        session._on_client_state_push({}, {
+            "cs": "error", "error_kind": "unhandledrejection",
+            "message": "turn creation failed",
+            "stack": "Error: turn creation failed\n    at send (app.js:9)",
+            "page_ts": 1001.0})
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["cs_type"], "error")
+        self.assertEqual(rec["error_kind"], "unhandledrejection")
+        self.assertIn("turn creation failed", rec["message"])
+        self.assertIn("at send", rec["stack"])
+
+    def test_client_state_lifecycle_record_whitelisted(self):
+        # The sampler's signature lands field by field; an
+        # unexpected field the page invents does NOT ride along —
+        # the record vocabulary is the layer's contract.
+        session = self._client_session()
+        session._on_client_state_push({}, {
+            "cs": "lifecycle", "generating": True, "composer_len": 0,
+            "composer_head": "", "title": "Gemini", "path": "/app",
+            "responses": 3, "user_turns": 4, "last_response_len": 2,
+            "surprise_field": "must not be filed", "page_ts": 1001.0})
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["cs_type"], "lifecycle")
+        self.assertTrue(rec["generating"])
+        self.assertEqual(rec["responses"], 3)
+        self.assertEqual(rec["user_turns"], 4)
+        self.assertEqual(rec["page_path"], "/app")
+        self.assertNotIn("surprise_field", rec)
+
+    def test_client_state_stream_frame_scrubbed_and_capped(self):
+        # A stream frame's content lands scrubbed, with the
+        # ORIGINAL length + hash kept; an over-cap chunk is
+        # truncated and says so.
+        session = self._client_session()
+        chunk = "frame text " + "G" * 64
+        session._on_client_state_push({}, {
+            "cs": "stream_frame", "stream_id": 1, "frame_idx": 0,
+            "chunk": chunk, "page_ts": 1001.0})
+        # Readable text (spaces break every token run, so the scrub
+        # leaves it intact) sized past the cap: the cap, not the
+        # scrub, is what must bite here.
+        big = "word " * (self.gw._CLIENT_STATE_CHUNK_LIMIT // 5 + 100)
+        session._on_client_state_push({}, {
+            "cs": "stream_frame", "stream_id": 1, "frame_idx": 1,
+            "chunk": big, "page_ts": 1001.1})
+        records = self._records()
+        self.assertEqual(len(records), 2)
+        self.assertIn("frame text", records[0]["chunk"])
+        self.assertNotIn("G" * 64, records[0]["chunk"])
+        self.assertEqual(records[0]["chunk_len"],
+                         len(chunk.encode("utf-8")))
+        self.assertIn("chunk_sha256", records[0])
+        self.assertTrue(records[1]["chunk_truncated"])
+        self.assertEqual(len(records[1]["chunk"]),
+                         self.gw._CLIENT_STATE_CHUNK_LIMIT)
+        self.assertEqual(records[1]["chunk_len"],
+                         len(big.encode("utf-8")))
+
+    def test_client_state_stream_open_reduces_url(self):
+        session = self._client_session()
+        session._on_client_state_push({}, {
+            "cs": "stream_open", "stream_id": 3, "via": "fetch",
+            "url": "https://gemini.google.com/v1/processSession?key=secret",
+            "page_ts": 1001.0})
+        records = self._records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["page_path"], "/v1/processSession")
+        self.assertNotIn("secret", str(records[0]))
+
+    def test_client_state_inert_without_capture(self):
+        # The production case: no capture installed, every push is
+        # a silent no-op and nothing is written.
+        session = self._session()
+        session._on_client_state_push({}, {
+            "cs": "nav", "method": "pushState",
+            "url": "https://gemini.google.com/app", "stack": "s",
+            "page_ts": 1.0})
+        self.assertFalse(os.path.exists(self.capture_path))
+
+    def test_client_state_unknown_type_and_garbage_dropped(self):
+        # Unknown cs types and non-dict payloads are dropped, not
+        # filed — and never raise into the binding dispatch.
+        session = self._client_session()
+        session._on_client_state_push({}, {"cs": "telepathy", "page_ts": 1.0})
+        session._on_client_state_push({}, "not a dict")
+        session._on_client_state_push({}, {"no_cs": True})
+        self.assertFalse(os.path.exists(self.capture_path))
+
+    def test_client_state_js_covers_the_four_pieces(self):
+        # A structural pin on the injected script: all four pieces
+        # present (nav hook, error surface, lifecycle sampler,
+        # stream tee), the binding name it reports through, and
+        # the idempotence guard that keeps re-installation safe.
+        js = self.gw._CLIENT_STATE_JS
+        self.assertIn("pushState", js)
+        self.assertIn("replaceState", js)
+        self.assertIn("unhandledrejection", js)
+        self.assertIn("setInterval", js)
+        self.assertIn("processsession", js.lower())
+        self.assertIn("clone", js)
+        self.assertIn(self.gw._CLIENT_STATE_BINDING, js)
+        self.assertIn("__museClientState", js)
+
+    def test_client_state_install_swallows_page_failures(self):
+        # No page at all: a quiet return. A page whose every
+        # registration raises: the install logs and returns, never
+        # raising into open().
+        session = self._session()
+        session._capture_path = self.capture_path
+        session._install_client_state_capture()
+
+        class _HostilePage:
+            def expose_binding(self, name, fn):
+                raise RuntimeError("no bindings here")
+
+            def add_init_script(self, **kwargs):
+                raise RuntimeError("no init scripts here")
+
+            def evaluate(self, script):
+                raise RuntimeError("no evaluate here")
+
+        session._page = _HostilePage()
+        session._ctx = None
+        session._install_client_state_capture()
+        # The hostile page's binding failure disables the layer:
+        # only the earlier no-page attempt's nothing was written.
+        self.assertFalse(os.path.exists(self.capture_path))
 
 
 if __name__ == "__main__":

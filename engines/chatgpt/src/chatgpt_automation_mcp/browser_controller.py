@@ -32,6 +32,41 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _panel_user_data_dir() -> Path:
+    """Resolve the dedicated Chrome profile this server may launch with.
+
+    Samuel's rule (Dec 6, 2026): a panel browser must NEVER run on the
+    browser's main default profile. Earlier builds of this controller
+    launched Chrome with the owner's real profile on Windows
+    (%LOCALAPPDATA%\\Google\\Chrome\\User Data) and Linux
+    (~/.config/google-chrome): the automation then shared cookies,
+    history and profile locks with the owner's own browser — and when
+    that browser was already running, the launch mostly handed its URL
+    to the owner's window and exited. Resolution order (the same rule
+    the panel driver enforces in driver/engines/profile_guard.py; this
+    copy is self-contained because the vendored server installs
+    standalone and cannot import the driver):
+      1. a dedicated profile the panel previously made for this seat —
+         the long-standing macOS Chrome-Automation dir, or a panel-area
+         profile from an earlier run;
+      2. otherwise create and use a profile named "muse" inside the
+         panel's own area (~/.config/muse-ai-panel/muse).
+    The OS default profile locations are never returned.
+    """
+    panel_area = Path.home() / ".config" / "muse-ai-panel"
+    candidates = [
+        Path.home() / "Library" / "Application Support" / "Google" / "Chrome-Automation",
+        panel_area / "chatgpt-profile",
+        panel_area / "muse",
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    created = panel_area / "muse"
+    created.mkdir(parents=True, exist_ok=True)
+    return created
+
+
 class ChatGPTBrowserController:
     """Controls ChatGPT web interface via Playwright"""
 
@@ -343,23 +378,23 @@ class ChatGPTBrowserController:
                     subprocess.run(['pkill', '-f', 'chrome'], capture_output=True)
                     await asyncio.sleep(get_delay("browser_close"))
             
-            # Launch Chrome with debugging port using default profile
+            # Launch Chrome with debugging port on the panel's OWN
+            # dedicated profile (see _panel_user_data_dir) — never the
+            # browser's main default profile, which earlier builds used
+            # on Windows and Linux.
             port = self.config.CDP_URL.split(':')[-1]
             
-            # Explicitly specify the default Chrome profile location
+            # One resolver for every platform: the dedicated profile
+            # the panel made for this seat, or a fresh "muse" profile
+            # in the panel's own area when none exists yet.
+            user_data_dir = str(_panel_user_data_dir())
             if system == "Darwin":
-                # macOS Chrome automation profile location
-                user_data_dir = os.path.expanduser("~/Library/Application Support/Google/Chrome-Automation")
                 # Use shell command to handle spaces properly
                 cmd = f'"{chrome_path}" --remote-debugging-port={port} --user-data-dir="{user_data_dir}" "https://chatgpt.com"'
                 use_shell = True
             else:
                 # For Windows and Linux, use list format
                 cmd = [chrome_path, f"--remote-debugging-port={port}"]
-                if system == "Windows":
-                    user_data_dir = os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\User Data")
-                else:  # Linux
-                    user_data_dir = os.path.expanduser("~/.config/google-chrome")
                 cmd.extend(["--user-data-dir", user_data_dir])
                 cmd.append("https://chatgpt.com")
                 use_shell = False
@@ -399,9 +434,13 @@ class ChatGPTBrowserController:
                 "--no-sandbox",
             ]
             
-            # Add user data directory for session persistence if not in test mode
+            # Add user data directory for session persistence if not in test mode.
+            # Same dedicated-profile rule as the CDP launch path: the
+            # resolver returns the panel's own profile on every
+            # platform (this line previously hardcoded the macOS path,
+            # which was dedicated but wrong everywhere else).
             if not self.config.TEST_MODE and self.config.PERSIST_SESSION:
-                user_data_dir = Path.home() / "Library" / "Application Support" / "Google" / "Chrome-Automation"
+                user_data_dir = _panel_user_data_dir()
                 launch_args.append(f"--user-data-dir={user_data_dir}")
                 logger.info(f"Using user data directory: {user_data_dir}")
             
